@@ -1,0 +1,22 @@
+# User-specific configuration and logs
+RadioStream.ini
+*.log
+
+# Build intermediates / binaries (publish a tested ASI via GitHub Releases)
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.asi
+*.dll
+
+# Local dependencies and tools
+bass*.dll
+yt-dlp.exe
+
+# IDE/editor state
+.vs/
+.vscode/
+*.user

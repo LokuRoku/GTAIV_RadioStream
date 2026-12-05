@@ -140,7 +140,27 @@ public:
                 resynced=true;
             }
             if(cur->pos>end){cur->pos=end;cur->pos-=cur->pos%4;}
+            // Never return data that would cross the live edge: a partial read
+            // here means the reader is racing the producer and would get stale
+            // bytes from the previous wrap of the circular buffer.
+            if(cur->pos + len > end){
+                // Reader is racing the producer: do not return a partial buffer
+                // that would wrap and deliver stale bytes from the previous cycle.
+                LeaveCriticalSection(&cs);
+                Sleep(5);
+                continue;
+            }
+            // Do not return a partial read either: a short n here means the
+            // buffer wrapped mid-request and the tail would be stale. Wait for
+            // the producer to fill the full window.
             size_t n=static_cast<size_t>(std::min<uint64_t>(len,end-cur->pos));n-=n%4;
+            if(n<len && streamReady && attempt<19){
+                // Partial read = buffer wrapped mid-request; the tail would be
+                // stale. Wait for the producer to fill the full window.
+                LeaveCriticalSection(&cs);
+                Sleep(5);
+                continue;
+            }
             if(n==0 && streamReady && attempt<19){
                 LeaveCriticalSection(&cs);
                 Sleep(5);
@@ -532,12 +552,19 @@ static DWORD WINAPI DecodeWorker(void*){
         // circular timeline outruns GTA and every reader repeatedly resyncs.
         // Keep the producer close to live speed while still allowing a small
         // preroll when the game has not opened a reader yet.
-        paceUntil += static_cast<ULONGLONG>(written) * 1000ULL / 48000ULL;
+        paceUntil += static_cast<ULONGLONG>(written) *1000ULL / 48000ULL;
         ULONGLONG now=GetTickCount64();
         // Do not let startup/network buffering force the producer to wait
         // against an empty timeline. Fill a cushion first, then run realtime.
         size_t queued=pcmBus.buffered();
         const size_t startupCushion=48000*4*3; // ~3 seconds
+        // If the buffer is>2/3 full, the producer is outrunning the slowest
+        // reader: stop pushing until it catches up (prevents wrap-around stale).
+        if(queued > buf.size() * 2 / 3){
+            paceUntil = now + 5;
+            Sleep(5);
+            continue;
+        }
         if(queued < startupCushion){
             paceUntil=now;
         } else if(paceUntil > now){

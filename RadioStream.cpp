@@ -82,7 +82,7 @@ class Broadcast {
     CRITICAL_SECTION cs;
     uint64_t end=0;
     uint64_t generation=0;
-    struct Cursor { void* reader=nullptr; uint64_t pos=0, epoch=0; } readers[64];
+    struct Cursor { void* reader=nullptr; uint64_t pos=0, epoch=0; ULONGLONG lastGetMs=0; } readers[64];
     size_t index=0;
     // User Music readers often prefetch several seconds ahead in a burst.
     // Keep a generous live cushion so a reader does not immediately catch up
@@ -106,6 +106,7 @@ public:
         if(!cur){cur=&readers[index++%64];}
         cur->reader=reader;
         cur->epoch=generation;
+        cur->lastGetMs=0;
         cur->pos=end>preroll?end-preroll:0;
         cur->pos-=cur->pos%4;
         LeaveCriticalSection(&cs);
@@ -125,73 +126,63 @@ public:
         if(len==0) Log("put written=0 queued=%zu end=%llu gen=%llu",queuedNow,end,generation);
         else if(queuedNow%48000==0) Log("put written=%zu queued=%zu end=%llu gen=%llu",len,queuedNow,end,generation);
     }
-    size_t get(void* reader,BYTE* out,size_t len,bool &resynced,uint64_t gameTime=0){
+    size_t get(void* reader,BYTE* out,size_t len,bool &resynced){
         resynced=false;
-        uint64_t posBefore=0;
-        // A short wait is safer than returning a zero-length sample: the GTA
-        // audio thread can occasionally request data exactly at the live edge.
-        // The decoder is paced, so this normally waits only one PCM chunk.
-        for(int attempt=0; attempt<20; ++attempt){
+        // Diagnostic only: do not change live cursor based on MP3 sample timestamps.
+        // All positions/end/oldest below are PCM byte offsets within one generation.
+        for(int attempt=0;attempt<20;++attempt){
+            const ULONGLONG now=GetTickCount64();
             EnterCriticalSection(&cs);
             Cursor* cur=nullptr;
             for(auto &r:readers)if(r.reader==reader){cur=&r;break;}
             if(!cur){LeaveCriticalSection(&cs);return 0;}
-            if(cur->epoch!=generation){cur->pos=end>preroll?end-preroll:0;cur->pos-=cur->pos%4;cur->epoch=generation;resynced=true;}
-            uint64_t oldest=end>buf.size()?end-buf.size():0;
+            const uint64_t before=cur->pos;
+            const uint64_t epochBefore=cur->epoch;
+            const uint64_t genNow=generation;
+            const uint64_t endNow=end;
+            const uint64_t oldest=endNow>buf.size()?endNow-buf.size():0;
+            const ULONGLONG idle=cur->lastGetMs && now>=cur->lastGetMs?now-cur->lastGetMs:0;
+            const bool newEpoch=cur->epoch!=generation;
+            bool overwritten=false;
+            if(newEpoch){
+                cur->pos=endNow>preroll?endNow-preroll:0;
+                cur->pos-=cur->pos%4;cur->epoch=generation;resynced=true;
+            }
             if(cur->pos<oldest){
-                cur->pos=end>preroll?end-preroll:oldest;
-                cur->pos-=cur->pos%4;
-                resynced=true;
+                cur->pos=endNow>preroll?endNow-preroll:oldest;
+                cur->pos-=cur->pos%4;resynced=true;overwritten=true;
             }
-            if(cur->pos>end){cur->pos=end;cur->pos-=cur->pos%4;}
-            // Game-time sync: if the caller provided the game sample time and
-            // the reader is behind it by more than preroll, pull the cursor to
-            // the game time (never below oldest). This is what stops a pause
-            // from "playing out the buffer" — the reader jumps to where the
-            // game actually is, not to where the ring happens to be.
-            if(gameTime!=0 && cur->pos + preroll < gameTime){
-                uint64_t target=gameTime>preroll?gameTime-preroll:0;
-                if(target<oldest)target=oldest;
-                if(target>end)target=end;
-                target-=target%4;
-                if(target!=cur->pos){cur->pos=target;resynced=true;}
-                Log("GAME_SYNC reader=%p gameTime=%llu pos=%llu->%llu oldest=%llu",reader,gameTime,posBefore,cur->pos,oldest);
-            }
-            // Never return data that would cross the live edge: a partial read
-            // here means the reader is racing the producer and would get stale
-            // bytes from the previous wrap of the circular buffer.
-            if(cur->pos + len > end){
-                // Reader is racing the producer: do not return a partial buffer
-                // that would wrap and deliver stale bytes from the previous cycle.
+            if(cur->pos>endNow){cur->pos=endNow;cur->pos-=cur->pos%4;}
+            const uint64_t afterSync=cur->pos;
+            // Keep the existing full-sample behaviour; no pause fix in this build.
+            if(cur->pos+len>endNow){
                 LeaveCriticalSection(&cs);
-                Sleep(5);
-                continue;
+                if(attempt<19){Sleep(5);continue;}
+                // Preserve previous behaviour of returning silence on timeout.
+                if(newEpoch||overwritten||idle>=500)
+                    Log("CURSOR reader=%p reason=%s%s idleMs=%llu old=%llu target=%llu end=%llu oldest=%llu gen=%llu prevGen=%llu filled=0 waitTimeout=1",
+                        reader,newEpoch?"generation":overwritten?"overwritten":"idle_observed",overwritten&&newEpoch?"+overwritten":"",
+                        static_cast<unsigned long long>(idle),static_cast<unsigned long long>(before),static_cast<unsigned long long>(afterSync),
+                        static_cast<unsigned long long>(endNow),static_cast<unsigned long long>(oldest),
+                        static_cast<unsigned long long>(genNow),static_cast<unsigned long long>(epochBefore));
+                return 0;
             }
-            // Do not return a partial read either: a short n here means the
-            // buffer wrapped mid-request and the tail would be stale. Wait for
-            // the producer to fill the full window.
-            size_t n=static_cast<size_t>(std::min<uint64_t>(len,end-cur->pos));n-=n%4;
-            if(n<len && streamReady && attempt<19){
-                // Partial read = buffer wrapped mid-request; the tail would be
-                // stale. Wait for the producer to fill the full window.
-                LeaveCriticalSection(&cs);
-                Sleep(5);
-                continue;
-            }
-            if(n==0 && streamReady && attempt<19){
-                LeaveCriticalSection(&cs);
-                Sleep(5);
-                continue;
-            }
-            posBefore=cur->pos;
-            size_t at=static_cast<size_t>(cur->pos%buf.size());
-            size_t first=std::min(n,buf.size()-at);
+            const size_t n=len; // len is frame-aligned in NextProbe
+            const size_t at=static_cast<size_t>(cur->pos%buf.size());
+            const size_t first=std::min(n,buf.size()-at);
             if(first)memcpy(out,buf.data()+at,first);
             if(n>first)memcpy(out+first,buf.data(),n-first);
             cur->pos+=n;
+            cur->lastGetMs=now;
+            const uint64_t after=cur->pos;
             LeaveCriticalSection(&cs);
-            if(n==0 || n<len || resynced) Log("get req=%zu n=%zu resync=%d pos=%llu->%llu oldest=%llu gameTime=%llu",len,n,resynced,posBefore,cur->pos,oldest,gameTime);
-            if(resynced && gameTime!=0) Log("GAME_SYNC reader=%p gameTime=%llu pos=%llu->%llu oldest=%llu",reader,gameTime,posBefore,cur->pos,oldest);
+            if(newEpoch||overwritten||idle>=500){
+                Log("CURSOR reader=%p reason=%s%s idleMs=%llu old=%llu target=%llu after=%llu end=%llu oldest=%llu gen=%llu prevGen=%llu filled=%zu",
+                    reader,newEpoch?"generation":overwritten?"overwritten":"idle_observed",overwritten&&newEpoch?"+overwritten":"",
+                    static_cast<unsigned long long>(idle),static_cast<unsigned long long>(before),static_cast<unsigned long long>(afterSync),
+                    static_cast<unsigned long long>(after),static_cast<unsigned long long>(endNow),static_cast<unsigned long long>(oldest),
+                    static_cast<unsigned long long>(genNow),static_cast<unsigned long long>(epochBefore),n);
+            }
             return n;
         }
         return 0;
@@ -447,6 +438,7 @@ static DWORD WINAPI MenuWorker(void* arg){
     SetTimer(h,1,300,nullptr);
     RefreshStatus();
     bool wasDown=false;
+    bool wasF9Down=false;
     MSG message{};
     for(;;){
         while(PeekMessageA(&message,nullptr,0,0,PM_REMOVE)){
@@ -461,6 +453,15 @@ static DWORD WINAPI MenuWorker(void* arg){
             if(show){SetForegroundWindow(h);SetFocus(stationList);}
         }
         wasDown=down;
+        bool f9=(GetAsyncKeyState(VK_F9)&0x8000)!=0;
+        if(f9 && !wasF9Down){
+            Log("========== F9 MARK tick=%llu active=%ld streamReady=%ld resyncs=%ld ==========",
+                static_cast<unsigned long long>(GetTickCount64()),
+                InterlockedCompareExchange(&activeStation,0,0),
+                InterlockedCompareExchange(&streamReady,0,0),
+                InterlockedCompareExchange(&resyncCount,0,0));
+        }
+        wasF9Down=f9;
         Sleep(25);
     }
 }
@@ -733,44 +734,10 @@ if (IsUserReader(reader) && (!output || *output == 0) && SUCCEEDED(bufferHr) && 
             memset(data, 0, length); // underrun = silence, never block the game audio thread
             bool resynced=false;
             uint64_t gt=sampleTime?*sampleTime:0;
-            size_t got = streamReady ? pcmBus.get(reader,data,length,resynced,gt) : 0;
+            size_t got = streamReady ? pcmBus.get(reader,data,length,resynced) : 0;
             if(got<length) memset(data+got,0,length-got);
             if(resynced)InterlockedIncrement(&resyncCount);
-            // PAUSE detector: if the game time did not advance since the last
-            // sample for this reader, the game is paused (or stalled). Log it
-            // once per reader so the log shows the pause, not just the resync.
-            {
-                static thread_local uint64_t lastTime[32]={0};
-                static thread_local void* lastReader[32]={nullptr};
-                int slot=-1;
-                for(int i=0;i<32;i++){if(lastReader[i]==reader){slot=i;break;}}
-                if(slot<0){for(int i=0;i<32;i++){if(!lastReader[i]){slot=i;lastReader[i]=reader;break;}}}
-                if(slot>=0){
-                    if(lastTime[slot]!=0 && gt!=0 && gt==lastTime[slot]){
-                        Log("PAUSE reader=%p time=%llu lastTime=%llu",reader,gt,lastTime[slot]);
-                    }
-                    lastTime[slot]=gt;
-                }
-            }
             if (number <= 50 || number %500 == 0 || resynced) Log("STREAM injected reader=%p bytes=%lu filled=%zu decodeCalls=%ld decodedBytes=%ld reconnects=%ld resyncs=%ld sample=%ld time=%llu",reader,length,got,decodeCalls,decodedBytes,reconnectCount,resyncCount,number,gt);
-        }
-// Pause detector: if the game time for this reader did not advance
-        // between two consecutive successful samples, the game is paused
-        // (or seeking). Log it once per reader so the log shows the pause
-        // without spamming every4608-byte block.
-        // Only when sampleTime is actually provided and non-zero.
-        if (IsUserReader(reader) && sampleTime && *sampleTime) {
-            static thread_local uint64_t lastTimeForReader[32]={0};
-            static thread_local void* lastReader[32]={nullptr};
-            int slot=-1;
-            for(int i=0;i<32;i++){if(lastReader[i]==reader){slot=i;break;}}
-            if(slot<0){for(int i=0;i<32;i++){if(!lastReader[i]){slot=i;lastReader[i]=reader;break;}}}
-            if(slot>=0){
-                if(lastTimeForReader[slot]==*sampleTime && *sampleTime!=0){
-                    Log("PAUSE reader=%p time=%llu lastTime=%llu",reader,*sampleTime,lastTimeForReader[slot]);
-                }
-                lastTimeForReader[slot]=*sampleTime;
-            }
         }
         if (number <= 12 || number % 500 == 0) {
         BOOL compressed=FALSE;

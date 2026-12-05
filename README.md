@@ -39,7 +39,3 @@ Station `Name` values can be in UTF-8 or the Windows system code page; the menu 
 - Paused/old User Music readers can fall behind the bounded 30-second PCM buffer and jump forward on resumption.
 - Some HLS sources may stall/reconnect; switch requests can be delayed while a blocking network read is in progress.
 - This is not an official Rockstar Games product or affiliated with the game, station owners, or BASS developers.
-
-## License
-
-No open-source license has been selected yet. The repository being public does **not** by itself grant permission to redistribute or modify its contents. Choose and add a `LICENSE` file before inviting contributions or reuse.

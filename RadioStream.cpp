@@ -120,10 +120,14 @@ public:
         memcpy(buf.data()+at,p,first);
         if(len>first)memcpy(buf.data(),p+first,len-first);
         end+=len;
+        size_t queuedNow=static_cast<size_t>(std::min<uint64_t>(end,buf.size()));
         LeaveCriticalSection(&cs);
+        if(len==0) Log("put written=0 queued=%zu end=%llu gen=%llu",queuedNow,end,generation);
+        else if(queuedNow%48000==0) Log("put written=%zu queued=%zu end=%llu gen=%llu",len,queuedNow,end,generation);
     }
-    size_t get(void* reader,BYTE* out,size_t len,bool &resynced){
+    size_t get(void* reader,BYTE* out,size_t len,bool &resynced,uint64_t gameTime=0){
         resynced=false;
+        uint64_t posBefore=0;
         // A short wait is safer than returning a zero-length sample: the GTA
         // audio thread can occasionally request data exactly at the live edge.
         // The decoder is paced, so this normally waits only one PCM chunk.
@@ -140,6 +144,19 @@ public:
                 resynced=true;
             }
             if(cur->pos>end){cur->pos=end;cur->pos-=cur->pos%4;}
+            // Game-time sync: if the caller provided the game sample time and
+            // the reader is behind it by more than preroll, pull the cursor to
+            // the game time (never below oldest). This is what stops a pause
+            // from "playing out the buffer" — the reader jumps to where the
+            // game actually is, not to where the ring happens to be.
+            if(gameTime!=0 && cur->pos + preroll < gameTime){
+                uint64_t target=gameTime>preroll?gameTime-preroll:0;
+                if(target<oldest)target=oldest;
+                if(target>end)target=end;
+                target-=target%4;
+                if(target!=cur->pos){cur->pos=target;resynced=true;}
+                Log("GAME_SYNC reader=%p gameTime=%llu pos=%llu->%llu oldest=%llu",reader,gameTime,posBefore,cur->pos,oldest);
+            }
             // Never return data that would cross the live edge: a partial read
             // here means the reader is racing the producer and would get stale
             // bytes from the previous wrap of the circular buffer.
@@ -166,12 +183,15 @@ public:
                 Sleep(5);
                 continue;
             }
+            posBefore=cur->pos;
             size_t at=static_cast<size_t>(cur->pos%buf.size());
             size_t first=std::min(n,buf.size()-at);
             if(first)memcpy(out,buf.data()+at,first);
             if(n>first)memcpy(out+first,buf.data(),n-first);
             cur->pos+=n;
             LeaveCriticalSection(&cs);
+            if(n==0 || n<len || resynced) Log("get req=%zu n=%zu resync=%d pos=%llu->%llu oldest=%llu gameTime=%llu",len,n,resynced,posBefore,cur->pos,oldest,gameTime);
+            if(resynced && gameTime!=0) Log("GAME_SYNC reader=%p gameTime=%llu pos=%llu->%llu oldest=%llu",reader,gameTime,posBefore,cur->pos,oldest);
             return n;
         }
         return 0;
@@ -380,9 +400,12 @@ static void ChooseStation(){
     if(i==InterlockedCompareExchange(&activeStation,0,0) && streamReady)return;
     InterlockedExchange(&requestedStation,static_cast<LONG>(i));
     InterlockedIncrement(&sourceRequestSerial);
-    StartStream();
+    // Do NOT call StartStream() here — the decode worker owns BASS.
+    // If it is blocked in bassData(), a separate watcher thread will
+    // terminate it and restart; the UI must never touch the stream.
     Log("MENU request station=%s",stations[static_cast<size_t>(i)].key.c_str());
     SetWindowTextA(statusLabel,"Switching source...");
+    Log("MENU F10 show=%d", InterlockedCompareExchange(&menuVisible,0,0) ? 1 : 0);
 }
 static LRESULT CALLBACK MenuProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     switch(msg){
@@ -502,6 +525,7 @@ static DWORD WINAPI DecodeWorker(void*){
             paceUntil=GetTickCount64();
             pcmBus.reset();
             InterlockedExchange(&streamReady,1);
+            Log("STREAM opened freq=%lu chans=%lu type=%s",bassFreq,bassChans,sourceType.c_str());
         }
         // BASS URL BLOCK mode waits for network data; only this worker calls BASS.
         DWORD got=bassData(bassStream,src.data(),4096*bassChans*sizeof(float));
@@ -547,31 +571,31 @@ static DWORD WINAPI DecodeWorker(void*){
         }
         previousL=src[(frames-1)*bassChans];previousR=bassChans==2?src[(frames-1)*bassChans+1]:previousL;
         inputBase+=frames;
-        pcmBus.put(reinterpret_cast<BYTE*>(dst.data()),written*4);
+pcmBus.put(reinterpret_cast<BYTE*>(dst.data()),written*4);
         // BASS can decode much faster than real time. Without pacing, the
         // circular timeline outruns GTA and every reader repeatedly resyncs.
         // Keep the producer close to live speed while still allowing a small
         // preroll when the game has not opened a reader yet.
-        paceUntil += static_cast<ULONGLONG>(written) *1000ULL / 48000ULL;
-        ULONGLONG now=GetTickCount64();
-        // Do not let startup/network buffering force the producer to wait
-        // against an empty timeline. Fill a cushion first, then run realtime.
         size_t queued=pcmBus.buffered();
-        const size_t startupCushion=48000*4*3; // ~3 seconds
-        // If the buffer is>2/3 full, the producer is outrunning the slowest
-        // reader: stop pushing until it catches up (prevents wrap-around stale).
-        if(queued > buf.size() * 2 / 3){
-            paceUntil = now + 5;
+        const size_t prerollBytes=48000*4*10; // 10 seconds behind live
+        // Wait for the buffer to fill to preroll before releasing realtime pacing.
+        if(queued < prerollBytes){
             Sleep(5);
             continue;
         }
-        if(queued < startupCushion){
-            paceUntil=now;
-        } else if(paceUntil > now){
-            ULONGLONG wait=paceUntil-now;
-            Sleep(static_cast<DWORD>(wait>250?250:wait));
-        } else if(now-paceUntil>1000){
-            paceUntil=now;
+        // Pace to realtime 48 kHz: one 1 ms sleep per 4800 bytes (10 ms of audio).
+        {
+            ULONGLONG now=GetTickCount64();
+            static ULONGLONG lastPace=0;
+            if(lastPace==0)lastPace=now;
+            ULONGLONG target=lastPace + static_cast<ULONGLONG>(written)*1000ULL/48000ULL;
+            if(target>now){
+                ULONGLONG wait=target-now;
+                Sleep(static_cast<DWORD>(wait>250?250:wait));
+                lastPace=target;
+            }else{
+                lastPace=now;
+            }
         }
     }
 }
@@ -610,7 +634,7 @@ static void Log(const char* fmt, ...) {
     vsnprintf_s(text, sizeof(text), _TRUNCATE, fmt, ap);
     va_end(ap);
     char line[1800]{};
-    int n = _snprintf_s(line, sizeof(line), _TRUNCATE, "%lu tid=%lu %s\r\n", GetTickCount(), GetCurrentThreadId(), text);
+    int n = _snprintf_s(line, sizeof(line), _TRUNCATE, "T+%lu tid=%lu %s\r\n", GetTickCount(), GetCurrentThreadId(), text);
     if (n <= 0) return;
     EnterCriticalSection(&logLock);
     DWORD written = 0;
@@ -705,13 +729,48 @@ static HRESULT STDMETHODCALLTYPE NextProbe(void* reader, WORD stream, void** sam
         BYTE* data=nullptr; DWORD length=0;
         HRESULT bufferHr = getData(*sample,&data,&length);
         // Replace the sample with decoded stream PCM. Length and timestamps stay unchanged.
-        if (IsUserReader(reader) && (!output || *output == 0) && SUCCEEDED(bufferHr) && data && length > 0 && length <= 192000 && length % 4 == 0) {
+if (IsUserReader(reader) && (!output || *output == 0) && SUCCEEDED(bufferHr) && data && length > 0 && length <=192000 && length % 4 == 0) {
             memset(data, 0, length); // underrun = silence, never block the game audio thread
             bool resynced=false;
-            size_t got = streamReady ? pcmBus.get(reader,data,length,resynced) : 0;
+            uint64_t gt=sampleTime?*sampleTime:0;
+            size_t got = streamReady ? pcmBus.get(reader,data,length,resynced,gt) : 0;
             if(got<length) memset(data+got,0,length-got);
             if(resynced)InterlockedIncrement(&resyncCount);
-            if (number <= 12 || number % 500 == 0 || resynced) Log("STREAM injected reader=%p bytes=%lu filled=%zu decodeCalls=%ld decodedBytes=%ld reconnects=%ld resyncs=%ld sample=%ld",reader,length,got,decodeCalls,decodedBytes,reconnectCount,resyncCount,number);
+            // PAUSE detector: if the game time did not advance since the last
+            // sample for this reader, the game is paused (or stalled). Log it
+            // once per reader so the log shows the pause, not just the resync.
+            {
+                static thread_local uint64_t lastTime[32]={0};
+                static thread_local void* lastReader[32]={nullptr};
+                int slot=-1;
+                for(int i=0;i<32;i++){if(lastReader[i]==reader){slot=i;break;}}
+                if(slot<0){for(int i=0;i<32;i++){if(!lastReader[i]){slot=i;lastReader[i]=reader;break;}}}
+                if(slot>=0){
+                    if(lastTime[slot]!=0 && gt!=0 && gt==lastTime[slot]){
+                        Log("PAUSE reader=%p time=%llu lastTime=%llu",reader,gt,lastTime[slot]);
+                    }
+                    lastTime[slot]=gt;
+                }
+            }
+            if (number <= 50 || number %500 == 0 || resynced) Log("STREAM injected reader=%p bytes=%lu filled=%zu decodeCalls=%ld decodedBytes=%ld reconnects=%ld resyncs=%ld sample=%ld time=%llu",reader,length,got,decodeCalls,decodedBytes,reconnectCount,resyncCount,number,gt);
+        }
+// Pause detector: if the game time for this reader did not advance
+        // between two consecutive successful samples, the game is paused
+        // (or seeking). Log it once per reader so the log shows the pause
+        // without spamming every4608-byte block.
+        // Only when sampleTime is actually provided and non-zero.
+        if (IsUserReader(reader) && sampleTime && *sampleTime) {
+            static thread_local uint64_t lastTimeForReader[32]={0};
+            static thread_local void* lastReader[32]={nullptr};
+            int slot=-1;
+            for(int i=0;i<32;i++){if(lastReader[i]==reader){slot=i;break;}}
+            if(slot<0){for(int i=0;i<32;i++){if(!lastReader[i]){slot=i;lastReader[i]=reader;break;}}}
+            if(slot>=0){
+                if(lastTimeForReader[slot]==*sampleTime && *sampleTime!=0){
+                    Log("PAUSE reader=%p time=%llu lastTime=%llu",reader,*sampleTime,lastTimeForReader[slot]);
+                }
+                lastTimeForReader[slot]=*sampleTime;
+            }
         }
         if (number <= 12 || number % 500 == 0) {
         BOOL compressed=FALSE;

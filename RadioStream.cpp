@@ -82,12 +82,17 @@ class Broadcast {
     CRITICAL_SECTION cs;
     uint64_t end=0;
     uint64_t generation=0;
-    struct Cursor { void* reader=nullptr; uint64_t pos=0, epoch=0; ULONGLONG lastGetMs=0; } readers[64];
+    struct Cursor { void* reader=nullptr; uint64_t pos=0, epoch=0, clockPos=0; ULONGLONG clockMs=0, lastGetMs=0; } readers[64];
     size_t index=0;
-    // User Music readers often prefetch several seconds ahead in a burst.
-    // Keep a generous live cushion so a reader does not immediately catch up
-    // with the producer and turn a short prefetch burst into silence.
-    static constexpr size_t preroll=48000*4*10; // 10 seconds behind live
+    // GTA prefetches many samples at once. Keep the original 10-second
+    // headroom and the 30-second ring, but expire samples by wall time.
+    static constexpr uint64_t bytesPerSecond=48000ULL*4;
+    static constexpr uint64_t preroll=bytesPerSecond*10;
+    static constexpr uint64_t expiryTolerance=bytesPerSecond/2;
+    static uint64_t initialPos(uint64_t latest){
+        uint64_t pos=latest>preroll?latest-preroll:0;
+        return pos-pos%4;
+    }
 public:
     Broadcast():buf(48000*4*30) {InitializeCriticalSection(&cs);}
     size_t buffered(){
@@ -97,7 +102,7 @@ public:
         return n;
     }
     ~Broadcast(){DeleteCriticalSection(&cs);}
-    void reset(){EnterCriticalSection(&cs); ++generation; end=0; for(auto &r:readers){r.pos=0;r.epoch=0;} LeaveCriticalSection(&cs);}
+    void reset(){EnterCriticalSection(&cs); ++generation; end=0; for(auto &r:readers){r.pos=0;r.epoch=0;r.clockPos=0;r.clockMs=0;r.lastGetMs=0;} LeaveCriticalSection(&cs);}
     void registerReader(void* reader){
         EnterCriticalSection(&cs);
         Cursor* cur=nullptr;
@@ -107,8 +112,9 @@ public:
         cur->reader=reader;
         cur->epoch=generation;
         cur->lastGetMs=0;
-        cur->pos=end>preroll?end-preroll:0;
-        cur->pos-=cur->pos%4;
+        cur->pos=initialPos(end);
+        cur->clockPos=cur->pos;
+        cur->clockMs=0;
         LeaveCriticalSection(&cs);
     }
     void put(const BYTE* p,size_t len){
@@ -121,10 +127,7 @@ public:
         memcpy(buf.data()+at,p,first);
         if(len>first)memcpy(buf.data(),p+first,len-first);
         end+=len;
-        size_t queuedNow=static_cast<size_t>(std::min<uint64_t>(end,buf.size()));
         LeaveCriticalSection(&cs);
-        if(len==0) Log("put written=0 queued=%zu end=%llu gen=%llu",queuedNow,end,generation);
-        else if(queuedNow%48000==0) Log("put written=%zu queued=%zu end=%llu gen=%llu",len,queuedNow,end,generation);
     }
     size_t get(void* reader,BYTE* out,size_t len,bool &resynced){
         resynced=false;
@@ -144,24 +147,48 @@ public:
             const ULONGLONG idle=cur->lastGetMs && now>=cur->lastGetMs?now-cur->lastGetMs:0;
             const bool newEpoch=cur->epoch!=generation;
             bool overwritten=false;
+            bool expired=false;
             if(newEpoch){
-                cur->pos=endNow>preroll?endNow-preroll:0;
-                cur->pos-=cur->pos%4;cur->epoch=generation;resynced=true;
+                cur->pos=initialPos(endNow);
+                cur->epoch=generation;
+                cur->clockPos=cur->pos;
+                cur->clockMs=0;
+                cur->lastGetMs=0;
+                resynced=true;
+            }
+            // The first actual sample request starts this reader's clock.
+            // Request bursts consume ahead of that clock (GTA prefetch); they
+            // must NOT cause the cursor to jump backwards or wait for real time.
+            if(!cur->clockMs){
+                cur->pos=initialPos(endNow);
+                cur->clockMs=now;
+                cur->clockPos=cur->pos;
+            }
+            const uint64_t elapsedMs=now>=cur->clockMs?now-cur->clockMs:0;
+            const uint64_t due=elapsedMs>(UINT64_MAX-cur->clockPos)/192ULL
+                ? UINT64_MAX:cur->clockPos+elapsedMs*192ULL;
+            // A missed slot is discarded. Keep the usual prefetch headroom
+            // relative to the producer and never seek beyond decoded PCM.
+            uint64_t latest=initialPos(endNow);
+            if(latest<oldest)latest=oldest+(4-oldest%4)%4;
+            if(due>cur->pos && due-cur->pos>=expiryTolerance){
+                const uint64_t target=std::min(due,latest);
+                if(target>cur->pos){cur->pos=target-target%4;expired=true;resynced=true;}
             }
             if(cur->pos<oldest){
-                cur->pos=endNow>preroll?endNow-preroll:oldest;
-                cur->pos-=cur->pos%4;resynced=true;overwritten=true;
+                cur->pos=latest;
+                overwritten=true;resynced=true;
             }
             if(cur->pos>endNow){cur->pos=endNow;cur->pos-=cur->pos%4;}
             const uint64_t afterSync=cur->pos;
-            // Keep the existing full-sample behaviour; no pause fix in this build.
+            // Wait briefly for a complete sample if the producer is behind.
             if(cur->pos+len>endNow){
                 LeaveCriticalSection(&cs);
                 if(attempt<19){Sleep(5);continue;}
                 // Preserve previous behaviour of returning silence on timeout.
-                if(newEpoch||overwritten||idle>=500)
+                if(newEpoch||overwritten||expired||idle>=500)
                     Log("CURSOR reader=%p reason=%s%s idleMs=%llu old=%llu target=%llu end=%llu oldest=%llu gen=%llu prevGen=%llu filled=0 waitTimeout=1",
-                        reader,newEpoch?"generation":overwritten?"overwritten":"idle_observed",overwritten&&newEpoch?"+overwritten":"",
+                        reader,newEpoch?"generation":overwritten?"overwritten":expired?"expired":"idle_observed",overwritten&&newEpoch?"+overwritten":"",
                         static_cast<unsigned long long>(idle),static_cast<unsigned long long>(before),static_cast<unsigned long long>(afterSync),
                         static_cast<unsigned long long>(endNow),static_cast<unsigned long long>(oldest),
                         static_cast<unsigned long long>(genNow),static_cast<unsigned long long>(epochBefore));
@@ -176,9 +203,9 @@ public:
             cur->lastGetMs=now;
             const uint64_t after=cur->pos;
             LeaveCriticalSection(&cs);
-            if(newEpoch||overwritten||idle>=500){
+            if(newEpoch||overwritten||expired||idle>=500){
                 Log("CURSOR reader=%p reason=%s%s idleMs=%llu old=%llu target=%llu after=%llu end=%llu oldest=%llu gen=%llu prevGen=%llu filled=%zu",
-                    reader,newEpoch?"generation":overwritten?"overwritten":"idle_observed",overwritten&&newEpoch?"+overwritten":"",
+                    reader,newEpoch?"generation":overwritten?"overwritten":expired?"expired":"idle_observed",overwritten&&newEpoch?"+overwritten":"",
                     static_cast<unsigned long long>(idle),static_cast<unsigned long long>(before),static_cast<unsigned long long>(afterSync),
                     static_cast<unsigned long long>(after),static_cast<unsigned long long>(endNow),static_cast<unsigned long long>(oldest),
                     static_cast<unsigned long long>(genNow),static_cast<unsigned long long>(epochBefore),n);
@@ -499,6 +526,8 @@ static DWORD WINAPI DecodeWorker(void*){
     bool havePrevious=false;
     DWORD noDataSince=0;
     ULONGLONG paceUntil=GetTickCount64();
+    uint64_t pacedFrames=0;
+    bool pacing=false;
     for(;;){
         LONG serial=InterlockedCompareExchange(&sourceRequestSerial,0,0);
         LONG selected=InterlockedCompareExchange(&requestedStation,0,0);
@@ -511,7 +540,7 @@ static DWORD WINAPI DecodeWorker(void*){
             if(sourceRequestSerial==serial)InterlockedExchange(&requestedStation,-1);
             pcmBus.reset();
             next=0.0;inputBase=0;havePrevious=false;noDataSince=0;
-            paceUntil=GetTickCount64();
+            paceUntil=GetTickCount64();pacedFrames=0;pacing=false;
             // Persist selection; avoid rewriting entire INI.
             if(!WritePrivateProfileStringA("RadioStream","ActiveSource",stations[selected].key.c_str(),iniFile.c_str()))
                 Log("MENU failed to save ActiveSource winerr=%lu",GetLastError());
@@ -523,7 +552,7 @@ static DWORD WINAPI DecodeWorker(void*){
                 bassStreamFree(bassStream);bassStream=0;continue;
             }
             next=0.0; inputBase=0; havePrevious=false;noDataSince=0;
-            paceUntil=GetTickCount64();
+            paceUntil=GetTickCount64();pacedFrames=0;pacing=false;
             pcmBus.reset();
             InterlockedExchange(&streamReady,1);
             Log("STREAM opened freq=%lu chans=%lu type=%s",bassFreq,bassChans,sourceType.c_str());
@@ -541,6 +570,7 @@ static DWORD WINAPI DecodeWorker(void*){
             InterlockedExchange(&streamReady,0);
             if(bassStream){bassStreamFree(bassStream);bassStream=0;}
             pcmBus.reset();
+            pacing=false;pacedFrames=0;
             Sleep(1500);
             // Reconnect is handled by the !bassStream branch above.
             InterlockedIncrement(&reconnectCount);
@@ -573,30 +603,30 @@ static DWORD WINAPI DecodeWorker(void*){
         previousL=src[(frames-1)*bassChans];previousR=bassChans==2?src[(frames-1)*bassChans+1]:previousL;
         inputBase+=frames;
 pcmBus.put(reinterpret_cast<BYTE*>(dst.data()),written*4);
-        // BASS can decode much faster than real time. Without pacing, the
-        // circular timeline outruns GTA and every reader repeatedly resyncs.
-        // Keep the producer close to live speed while still allowing a small
-        // preroll when the game has not opened a reader yet.
-        size_t queued=pcmBus.buffered();
-        const size_t prerollBytes=48000*4*10; // 10 seconds behind live
-        // Wait for the buffer to fill to preroll before releasing realtime pacing.
-        if(queued < prerollBytes){
-            Sleep(5);
-            continue;
+        // BASS can decode faster than real time; build GTA prefetch headroom,
+        // then keep the producer near live speed.
+        // Fill GTA's prefetch cushion before pacing. On resume, cursors
+        // advance by elapsed wall time instead of replaying this old PCM.
+        if(!pacing){
+            if(pcmBus.buffered() < 48000*4*10){Sleep(5);continue;}
+            pacing=true;
+            pacedFrames=0;
+            paceUntil=GetTickCount64();
         }
-        // Pace to realtime 48 kHz: one 1 ms sleep per 4800 bytes (10 ms of audio).
-        {
-            ULONGLONG now=GetTickCount64();
-            static ULONGLONG lastPace=0;
-            if(lastPace==0)lastPace=now;
-            ULONGLONG target=lastPace + static_cast<ULONGLONG>(written)*1000ULL/48000ULL;
-            if(target>now){
-                ULONGLONG wait=target-now;
-                Sleep(static_cast<DWORD>(wait>250?250:wait));
-                lastPace=target;
-            }else{
-                lastPace=now;
-            }
+        // Pace decoded PCM to real time. The old implementation paced from a
+        // static local clock, which survived station changes and could leave
+        // the worker asleep for a long time after reconnecting.
+        pacedFrames += written;
+        ULONGLONG target=paceUntil + (pacedFrames*1000ULL)/48000ULL;
+        ULONGLONG now=GetTickCount64();
+        if(target>now){
+            ULONGLONG wait=target-now;
+            Sleep(static_cast<DWORD>(wait>250?250:wait));
+        }else if(now-target>1000){
+            // The decoder fell more than a second behind: re-anchor instead
+            // of continuously trying to catch up in a tight loop.
+            paceUntil=now;
+            pacedFrames=0;
         }
     }
 }

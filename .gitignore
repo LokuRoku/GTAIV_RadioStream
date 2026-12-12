@@ -17,6 +17,7 @@ bass*.dll
 yt-dlp.exe
 /ffmpeg.exe
 /.radiostream-local/
+/tests/AudioRegression.cpp
 
 # IDE/editor state
 .vs/

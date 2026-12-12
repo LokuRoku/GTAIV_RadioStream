@@ -372,6 +372,7 @@ public:
         uint64_t generation=0;
         size_t fade=0;
         bool started=false;
+        uint64_t missedFrames=0;
     };
 
     struct MixAnchor {
@@ -381,8 +382,13 @@ public:
     };
 
     size_t readMixChannel(MixCursor& cursor,MixAnchor& anchor,DWORD channel,BYTE* out,size_t bytes){
+        if(channel>1 || bytes%sizeof(int16_t))return 0;
         std::unique_lock<std::mutex> guard(lock,std::try_to_lock);
-        if(!guard || channel>1 || bytes%sizeof(int16_t))return 0;
+        if(!guard){
+            // The mixer owns the cursor under lateLock even when PCM is busy.
+            cursor.missedFrames+=bytes/sizeof(int16_t);
+            return 0;
+        }
         constexpr size_t lead=pcmBytesPerSecond/2;
         constexpr size_t fadeLength=pcmRate/10;
         const uint64_t oldest=end>buf.size()?end-buf.size():0;
@@ -390,8 +396,18 @@ public:
             if(end<lead)return 0;
             anchor={end-lead,generation,true};
         }
-        if(!cursor.started || cursor.generation!=generation || cursor.pos<oldest)
+        const uint64_t missed=cursor.missedFrames;
+        cursor.missedFrames=0;
+        const bool restarted=cursor.started && (cursor.generation!=generation || cursor.pos<oldest);
+        if(!cursor.started || restarted)
             cursor={anchor.pos,generation,fadeLength,true};
+        // Catch up only on contention. A real underrun must resume at the next
+        // available frame, without skipping future audio or restarting the fade.
+        if(missed && !restarted){
+            const auto skip=std::min<uint64_t>(missed,(end-cursor.pos)/pcmFrameBytes);
+            cursor.pos+=skip*pcmFrameBytes;
+            cursor.fade-=static_cast<size_t>(std::min<uint64_t>(skip,cursor.fade));
+        }
         const size_t frames=static_cast<size_t>(std::min<uint64_t>(
             bytes/sizeof(int16_t),(end-cursor.pos)/pcmFrameBytes));
         size_t at=static_cast<size_t>(cursor.pos%buf.size());

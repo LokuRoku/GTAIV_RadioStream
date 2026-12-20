@@ -54,7 +54,7 @@ static HRESULT WINAPI ReadState(Device* device,DWORD size,LPVOID buffer){
     if(FAILED(hr) || !buffer || !info.device)return hr;
 
     const auto now=GetTickCount64();
-    const bool open=visible.load();
+    const bool open=CapturingInput();
     if(info.mouse && info.hasWheel){
         lastDirectWheel.store(now);
         lastMouseState.store(now);
@@ -83,7 +83,7 @@ static HRESULT WINAPI ReadData(Device* device,DWORD stride,LPDIDEVICEOBJECTDATA 
     if(FAILED(hr) || !count || !info.device)return hr;
 
     const auto now=GetTickCount64();
-    const bool open=visible.load();
+    const bool open=CapturingInput();
     if(info.mouse && info.hasWheel)lastDirectWheel.store(now);
     if(stride<2*sizeof(DWORD)){
         if(open || now<inputReleaseUntil.load())*count=0;

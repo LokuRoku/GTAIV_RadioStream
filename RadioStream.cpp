@@ -1127,7 +1127,8 @@ static HRESULT STDMETHODCALLTYPE OpenProbe(void* reader, LPCWSTR path) {
     HRESULT hr = openOriginal(reader, path);
 
     if (SUCCEEDED(hr)) {
-        pcmBus.registerReader(reader,path && wcsstr(path,L"User Music"));
+        const bool userMusic=path && FindStringOrdinal(FIND_FROMSTART,path,-1,L"User Music",-1,TRUE)>=0;
+        pcmBus.registerReader(reader,userMusic);
     }
     return hr;
 }

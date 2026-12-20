@@ -50,6 +50,12 @@ static void Record(Event){}
 
 enum class Input { open, up, down, pageUp, pageDown, home, end, connect };
 static std::atomic<bool> visible{false};
+static std::atomic<ULONGLONG> lastDraw{0};
+
+static bool CapturingInput(){
+    const auto tick=lastDraw.load();
+    return visible.load() && tick && GetTickCount64()-tick<500;
+}
 static std::atomic<WNDPROC> previousWindowProc{nullptr};
 static std::atomic<HWND> gameWindow{nullptr};
 static std::atomic<bool> f10Down{false};
@@ -83,7 +89,7 @@ static void ScrollWheel(LONG delta){
 
 static void CloseMenu(){
     // Drop buffered game input crossing the transition to normal controls.
-    inputReleaseUntil.store(GetTickCount64()+120);
+    if(CapturingInput())inputReleaseUntil.store(GetTickCount64()+120);
     visible.store(false);
 }
 
@@ -97,7 +103,7 @@ static void ToggleMenu(){
     if(f10Down.exchange(true))return;
     Record(Event::f10);
     if(visible.load())CloseMenu();
-    else {Queue(Input::open);visible.store(true);}
+    else {Queue(Input::open);lastDraw.store(0);visible.store(true);}
 }
 
 static void PollToggle(){
@@ -127,7 +133,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd,UINT message,WPARAM key,LPARAM deta
             return 0;
         }
         if(key==VK_ESCAPE && escapeOwned.load())return 0;
-        if(visible.load() && !alt){
+        if(CapturingInput() && !alt){
             switch(key){
             case VK_ESCAPE:
                 if(down)CloseOnEscape();
@@ -143,13 +149,13 @@ static LRESULT CALLBACK WindowProc(HWND hwnd,UINT message,WPARAM key,LPARAM deta
             }
         }
     }
-    if(visible.load() && message>=WM_MOUSEFIRST && message<=WM_MOUSELAST){
+    if(CapturingInput() && message>=WM_MOUSEFIRST && message<=WM_MOUSELAST){
         const auto stamp=lastDirectWheel.load();
         if(message==WM_MOUSEWHEEL && (!stamp || GetTickCount64()-stamp>=250))
             ScrollWheel(GET_WHEEL_DELTA_WPARAM(key));
         return 0;
     }
-    if(visible.load() && message==WM_CHAR)return 0;
+    if(CapturingInput() && message==WM_CHAR)return 0;
     const auto previous=previousWindowProc.load();
     return previous?CallWindowProcW(previous,hwnd,message,key,detail)
                    :DefWindowProcW(hwnd,message,key,detail);
@@ -359,7 +365,7 @@ static bool PrepareTexture(IDirect3DDevice9* device,int width,int height,int act
     return true;
 }
 
-static void Draw(IDirect3DDevice9* device,IDirect3DSurface9* target){
+static void Draw(IDirect3DDevice9* device,IDirect3DSurface9* target,bool inScene=false){
     if(!visible.load()){ReleaseTexture();return;}
     const int active=InterlockedCompareExchange(&activeStation,0,0);
     ApplyInput(active);
@@ -383,11 +389,14 @@ static void Draw(IDirect3DDevice9* device,IDirect3DSurface9* target){
     if(SUCCEEDED(state->Capture()) && SUCCEEDED(device->GetRenderTarget(0,&oldTarget))){
         device->GetDepthStencilSurface(&oldDepth);
         device->SetDepthStencilSurface(nullptr);
-        if(SUCCEEDED(device->SetRenderTarget(0,target)) && SUCCEEDED(device->BeginScene())){
+        if(SUCCEEDED(device->SetRenderTarget(0,target)) && (inScene || SUCCEEDED(device->BeginScene()))){
             const D3DVIEWPORT9 viewport{0,0,info.Width,info.Height,0.0f,1.0f};
             device->SetViewport(&viewport);
             device->SetVertexShader(nullptr);
             device->SetPixelShader(nullptr);
+            device->SetStreamSourceFreq(0,1);
+            device->SetStreamSourceFreq(1,1);
+            device->SetRenderState(D3DRS_MULTISAMPLEMASK,0xffffffff);
             device->SetFVF(D3DFVF_XYZRHW|D3DFVF_TEX1);
             device->SetRenderState(D3DRS_ZENABLE,FALSE);
             device->SetRenderState(D3DRS_STENCILENABLE,FALSE);
@@ -428,7 +437,7 @@ static void Draw(IDirect3DDevice9* device,IDirect3DSurface9* target){
             const Vertex quad[]={{x,y,0,1,0,0},{x+width,y,0,1,u,0},
                                  {x,y+height,0,1,0,v},{x+width,y+height,0,1,u,v}};
             drawn=SUCCEEDED(device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP,2,quad,sizeof(Vertex)));
-            device->EndScene();
+            if(!inScene)device->EndScene();
         }
         device->SetRenderTarget(0,oldTarget);
         device->SetDepthStencilSurface(oldDepth);
@@ -437,6 +446,7 @@ static void Draw(IDirect3DDevice9* device,IDirect3DSurface9* target){
     if(oldDepth)oldDepth->Release();
     if(oldTarget)oldTarget->Release();
     state->Release();
+    if(drawn)lastDraw.store(GetTickCount64());
     Record(drawn?Event::draw:Event::drawError);
 }
 
@@ -457,6 +467,128 @@ static std::atomic<IDirect3DDevice9*> gameDevice{nullptr};
 static std::atomic<void**> primarySwapTable{nullptr};
 static std::atomic<IDirect3DDevice9*> forwardingWrapper{nullptr};
 static thread_local bool insideDevicePresent=false;
+
+// Steam Overlay can route native swap-chain Present back through the patched
+// vtable. Leave both native Present slots alone.
+static bool WindowsD3D9Loaded(){
+    wchar_t path[MAX_PATH]{};
+    const UINT n=GetSystemDirectoryW(path,MAX_PATH);
+    if(n && n<MAX_PATH && !wcscat_s(path,L"\\d3d9.dll") && GetModuleHandleW(path))return true;
+    const UINT wow=GetSystemWow64DirectoryW(path,MAX_PATH);
+    return wow && wow<MAX_PATH && !wcscat_s(path,L"\\d3d9.dll") && GetModuleHandleW(path);
+}
+
+using EndSceneFn=HRESULT (WINAPI*)(IDirect3DDevice9*);
+static EndSceneFn originalEndScene=nullptr;
+static Reset nativeReset=nullptr;
+static std::atomic<IDirect3DDevice9*> nativeDevice{nullptr};
+using GetChainFn=HRESULT (WINAPI*)(IDirect3DDevice9*,UINT,IDirect3DSwapChain9**);
+static GetChainFn originalGetChain=nullptr;
+static std::atomic<ULONGLONG> lastGamePresent{0};
+static thread_local bool drawingChain=false;
+
+// Wrap only the reference returned to GTA. Steam and D3D9 keep the real chain.
+class GameChain final : public IDirect3DSwapChain9 {
+    IDirect3DSwapChain9* chain;
+    std::atomic<ULONG> refs{1};
+public:
+    explicit GameChain(IDirect3DSwapChain9* real):chain(real){}
+    HRESULT WINAPI QueryInterface(REFIID iid,void** out) override {
+        if(!out)return E_POINTER;
+        if(iid==__uuidof(IUnknown) || iid==__uuidof(IDirect3DSwapChain9)){
+            *out=static_cast<IDirect3DSwapChain9*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return chain->QueryInterface(iid,out);
+    }
+    ULONG WINAPI AddRef() override {return ++refs;}
+    ULONG WINAPI Release() override {
+        const ULONG count=--refs;
+        if(!count){chain->Release();delete this;}
+        return count;
+    }
+    HRESULT WINAPI Present(const RECT* src,const RECT* dst,HWND wnd,const RGNDATA* dirty,DWORD flags) override {
+        lastGamePresent.store(GetTickCount64());
+        {
+            std::lock_guard<std::mutex> guard(graphicsLock);
+            if(!visible.load())ReleaseTexture();
+            else{
+                IDirect3DDevice9* device=nullptr;
+                IDirect3DSurface9* target=nullptr;
+                if(SUCCEEDED(chain->GetDevice(&device))){
+                    if(SUCCEEDED(chain->GetBackBuffer(0,D3DBACKBUFFER_TYPE_MONO,&target))){
+                        drawingChain=true;
+                        Draw(device,target);
+                        drawingChain=false;
+                        target->Release();
+                    }
+                    device->Release();
+                }
+            }
+        }
+        return chain->Present(src,dst,wnd,dirty,flags);
+    }
+    HRESULT WINAPI GetFrontBufferData(IDirect3DSurface9* s) override {return chain->GetFrontBufferData(s);}
+    HRESULT WINAPI GetBackBuffer(UINT i,D3DBACKBUFFER_TYPE type,IDirect3DSurface9** out) override {
+        return chain->GetBackBuffer(i,type,out);
+    }
+    HRESULT WINAPI GetRasterStatus(D3DRASTER_STATUS* out) override {return chain->GetRasterStatus(out);}
+    HRESULT WINAPI GetDisplayMode(D3DDISPLAYMODE* out) override {return chain->GetDisplayMode(out);}
+    HRESULT WINAPI GetDevice(IDirect3DDevice9** out) override {return chain->GetDevice(out);}
+    HRESULT WINAPI GetPresentParameters(D3DPRESENT_PARAMETERS* out) override {return chain->GetPresentParameters(out);}
+};
+
+static HRESULT WINAPI NativeGetChain(IDirect3DDevice9* device,UINT index,IDirect3DSwapChain9** out){
+    const HRESULT hr=originalGetChain(device,index,out);
+    if(SUCCEEDED(hr) && !index && out && *out && device==nativeDevice.load()){
+        MEMORY_BASIC_INFORMATION caller{};
+        if(VirtualQuery(_ReturnAddress(),&caller,sizeof(caller)) && caller.AllocationBase==GetModuleHandleW(nullptr)){
+            if(auto* proxy=new(std::nothrow) GameChain(*out))*out=proxy;
+        }
+    }
+    return hr;
+}
+
+static HRESULT WINAPI NativeEndScene(IDirect3DDevice9* device){
+    if(!drawingChain && device==nativeDevice.load()){
+        if(!gameWindow.load()){
+            D3DDEVICE_CREATION_PARAMETERS params{};
+            if(SUCCEEDED(device->GetCreationParameters(&params)))AttachInput(params.hFocusWindow);
+        }
+        const auto tick=lastGamePresent.load();
+        if(tick && GetTickCount64()-tick<500)return originalEndScene(device);
+        std::lock_guard<std::mutex> guard(graphicsLock);
+        if(!visible.load())ReleaseTexture();
+        else{
+            IDirect3DSurface9* surface=nullptr;
+            if(SUCCEEDED(device->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&surface))){
+                Draw(device,surface,true);
+                surface->Release();
+            }
+        }
+    }
+    return originalEndScene(device);
+}
+
+static HRESULT WINAPI NativeReset(IDirect3DDevice9* device,D3DPRESENT_PARAMETERS* params){
+    if(device==nativeDevice.load()){
+        std::lock_guard<std::mutex> guard(graphicsLock);
+        ReleaseTexture();
+    }
+    return nativeReset(device,params);
+}
+
+// Called under deviceHookLock. The discovery thread never calls native COM methods.
+static bool AttachNative(IDirect3DDevice9* device,void** table){
+    if(!nativeReset)Patch(&table[16],reinterpret_cast<void*>(&NativeReset),reinterpret_cast<void**>(&nativeReset));
+    if(table[16]!=reinterpret_cast<void*>(&NativeReset))return false;
+    if(!originalEndScene)Patch(&table[42],reinterpret_cast<void*>(&NativeEndScene),reinterpret_cast<void**>(&originalEndScene));
+    if(table[42]!=reinterpret_cast<void*>(&NativeEndScene))return false;
+    if(!originalGetChain)Patch(&table[14],reinterpret_cast<void*>(&NativeGetChain),reinterpret_cast<void**>(&originalGetChain));
+    nativeDevice.store(device);
+    return true;
+}
 
 static HRESULT WINAPI PresentSwap(IDirect3DSwapChain9* chain,const RECT* src,const RECT* dst,
                                    HWND hwnd,const RGNDATA* dirty,DWORD flags){
@@ -563,6 +695,10 @@ static void AttachDevice(IDirect3DDevice9* device,HWND focus){
     if(useRealSwap.load())return; // Keep the game wrapper once its real chain is found.
     if(gameDevice.load()==device)return;
     auto table=*reinterpret_cast<void***>(device);
+    if(WindowsD3D9Loaded()){
+        if(AttachNative(device,table))AttachInput(focus);
+        return;
+    }
     if(!reset)Patch(&table[16],reinterpret_cast<void*>(&ResetDevice),reinterpret_cast<void**>(&reset));
     // Install Reset before allowing any default-pool texture to be created.
     if(table[16]!=reinterpret_cast<void*>(&ResetDevice))return;
@@ -648,6 +784,10 @@ static DWORD WINAPI FindExistingDevice(void* module){
                 Record(Event::realDevice);
                 std::lock_guard<std::mutex> guard(deviceHookLock);
                 auto table=*reinterpret_cast<void***>(forwarded);
+                if(WindowsD3D9Loaded()){
+                    AttachNative(forwarded,table);
+                    return 0;
+                }
                 if(!resetForwarded)
                     Patch(&table[16],reinterpret_cast<void*>(&ResetForwarded),reinterpret_cast<void**>(&resetForwarded));
                 if(resetForwarded && HookSwapChain(forwarded)){

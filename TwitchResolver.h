@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -124,6 +125,7 @@ static std::string PickPlaylist(std::string_view playlist,const std::string& mas
     if(playlist.substr(0,3)=="\xef\xbb\xbf")playlist.remove_prefix(3);
     if(playlist.substr(0,7)!="#EXTM3U")return {};
     std::string firstVariant;
+    std::vector<char> combined(16384);
     bool variant=false, audioGroup=false;
     while(!playlist.empty()){
         const auto end=playlist.find('\n');
@@ -144,12 +146,11 @@ static std::string PickPlaylist(std::string_view playlist,const std::string& mas
                 return ch<=' ' || ch=='"' || ch=='\\' || ch==127;
             }))continue;
             std::string entry(line);
-            char combined[16384]{};
-            DWORD length=sizeof(combined);
-            if(FAILED(UrlCombineA(masterUrl.c_str(),entry.c_str(),combined,&length,URL_DONT_ESCAPE_EXTRA_INFO)) ||
-               std::string_view(combined).substr(0,8)!="https://")continue;
-            if(audioGroup || line.find("/audio_only/")!=std::string_view::npos)return combined;
-            if(firstVariant.empty())firstVariant=combined;
+            DWORD length=static_cast<DWORD>(combined.size());
+            if(FAILED(UrlCombineA(masterUrl.c_str(),entry.c_str(),combined.data(),&length,URL_DONT_ESCAPE_EXTRA_INFO)) ||
+               length>=combined.size() || std::string_view(combined.data(),length).substr(0,8)!="https://")continue;
+            if(audioGroup || line.find("/audio_only/")!=std::string_view::npos)return {combined.data(),length};
+            if(firstVariant.empty())firstVariant.assign(combined.data(),length);
         }
     }
     return firstVariant;

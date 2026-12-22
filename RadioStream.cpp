@@ -34,6 +34,7 @@ using BASS_StreamCreateURL_t = HSTREAM (WINAPI*)(const char*,DWORD,DWORD,void*,v
 using BASS_ChannelGetData_t = DWORD (WINAPI*)(DWORD,void*,DWORD);
 using BASS_ChannelGetInfo_t = BOOL (WINAPI*)(DWORD,void*);
 using BASS_StreamFree_t = BOOL (WINAPI*)(DWORD);
+using BassCancel = BOOL (WINAPI*)(void*);
 using BASS_PluginLoad_t = DWORD (WINAPI*)(const char*,DWORD);
 using BASS_HLS_StreamCreateURL_t = HSTREAM (WINAPI*)(const char*,DWORD,void*,void*);
 struct BassInfo { DWORD freq,chans,flags,ctype,origres; void* plugin; DWORD sample; void* filename; };
@@ -49,19 +50,39 @@ static BASS_PluginLoad_t bassPluginLoad=nullptr;
 static BASS_HLS_StreamCreateURL_t bassHlsURL=nullptr;
 static HMODULE hlsLib=nullptr;
 static std::string hlsPath;
-static bool sourceIsHls=false, sourceIsTwitch=false, normalizeSource=false;
-static std::string moduleDir, sourceType, sourceInput;
-static DWORD bassFreq=0,bassChans=0;
+static std::string moduleDir;
+// A retired decoder can still be inside a synchronous call. Its stream,
+// resolver and format must remain private until the call returns.
+static thread_local bool sourceIsHls=false, sourceIsTwitch=false, normalizeSource=false;
+static thread_local std::string sourceType, sourceInput;
+static thread_local DWORD bassFreq=0,bassChans=0;
 static HMODULE bassLib=nullptr;
 static bool bassInitialized=false;
-static HSTREAM bassStream=0;
-static volatile LONG streamStarted=0, streamReady=0;
-static std::string streamUrl;
-static float sourceGain=1.0f;
+static thread_local HSTREAM bassStream=0;
+static volatile LONG streamReady=0;
+static thread_local std::string streamUrl;
+static thread_local float sourceGain=1.0f;
 struct Station { std::string key, name, type, url; float gain; bool normalize; };
 static std::vector<Station> stations; // initialized before the graphics hook is installed
 static std::string iniFile;
+static bool allowHttp=false;
 static volatile LONG requestedStation=-1, activeStation=-1;
+static std::atomic<unsigned> requestGeneration{0};
+static thread_local unsigned decoderGeneration=0;
+static std::mutex requestLock;
+static HANDLE stationEvent=nullptr;
+static ULONGLONG lastProgress=0;
+static bool retriedStall=false;
+static void RequestStation(LONG index){
+    std::lock_guard<std::mutex> guard(requestLock);
+    const LONG pending=InterlockedCompareExchange(&requestedStation,0,0);
+    if(index<0 || index==pending ||
+       (pending<0 && index==InterlockedCompareExchange(&activeStation,0,0) &&
+        InterlockedCompareExchange(&streamReady,0,0)))return;
+    ++requestGeneration;
+    retriedStall=false;
+    InterlockedExchange(&requestedStation,index);
+}
 static void StartStream();
 
 static constexpr DWORD pcmRate=48000;
@@ -536,6 +557,17 @@ public:
 };
 static Broadcast pcmBus;
 
+// Page permissions are shared by slots on the same page. Serialize our
+// updates and stop further installations if restoring a page ever fails.
+static std::mutex patchLock;
+static bool patchFault=false;
+static void RestoreProtection(void* address,size_t length,DWORD protection){
+    DWORD ignored=0;
+    if(VirtualProtect(address,length,protection,&ignored))return;
+    if(VirtualProtect(address,length,protection,&ignored))return;
+    patchFault=true;
+    OutputDebugStringA("RadioStream: failed to restore page protection. Further changes disabled.");
+}
 
 namespace {
 constexpr uintptr_t mixerRva=0x4841C0;
@@ -617,11 +649,13 @@ static bool CanPatchMixerCopies(){
 }
 
 static bool InstallLateMixer(){
-    if(!CanPatchMixerCopies())return false;
+    std::lock_guard<std::mutex> guard(patchLock);
+    if(patchFault || !CanPatchMixerCopies())return false;
     auto* first=reinterpret_cast<BYTE*>(gameBase+firstCopyRva);
     auto* second=reinterpret_cast<BYTE*>(gameBase+secondCopyRva);
     auto* bridge=reinterpret_cast<BYTE*>(gameBase+mixerBridgeRva);
     constexpr size_t patchSpan=mixerBridgeRva-firstCopyRva+5;
+    static_assert(firstCopyRva/4096==(mixerBridgeRva+4)/4096);
     const DWORD firstOriginal=RelativeBranch(firstCopyRva,nativeCopyRva);
     const DWORD firstNew=RelativeBranch(firstCopyRva,mixerBridgeRva);
     const DWORD secondOriginal=RelativeBranch(secondCopyRva,nativeCopyRva);
@@ -640,17 +674,23 @@ static bool InstallLateMixer(){
     auto* firstWord=reinterpret_cast<volatile LONG*>(first);
     auto* secondOperand=reinterpret_cast<volatile LONG*>(second+1);
     bool installed=false;
+    bool published=false;
     if(FlushInstructionCache(GetCurrentProcess(),bridge,5) &&
        InterlockedCompareExchange(firstWord,newWord,oldWord)==oldWord){
+        published=true;
         // The first CALL's high displacement byte is preserved. Its remaining
         // bytes and the second CALL's full displacement are aligned stores.
         installed=InterlockedCompareExchange(secondOperand,static_cast<LONG>(secondNew),
                                               static_cast<LONG>(secondOriginal))==static_cast<LONG>(secondOriginal);
         if(!installed)InterlockedCompareExchange(firstWord,oldWord,newWord);
     }
-    FlushInstructionCache(GetCurrentProcess(),first,patchSpan);
-    DWORD ignored=0;
-    VirtualProtect(first,patchSpan,old,&ignored);
+    // A published bridge may still have an in-flight caller after rollback.
+    if(!published && bridge[0]==0xE9 && !memcmp(bridge+1,&jump,sizeof(jump)))memset(bridge,0xCC,5);
+    if(!FlushInstructionCache(GetCurrentProcess(),first,patchSpan)){
+        patchFault=true;
+        OutputDebugStringA("RadioStream: mixer instruction cache flush failed.");
+    }
+    RestoreProtection(first,patchSpan,old);
     return installed;
 }
 }
@@ -706,8 +746,48 @@ static bool IsTwitchType(const std::string& type){
 }
 
 static bool StationChanged(LONG current){
-    const LONG pending=InterlockedCompareExchange(&requestedStation,0,0);
-    return pending>=0 && pending!=current;
+    return current>=0 && decoderGeneration!=requestGeneration.load();
+}
+
+// Treat INI entries and resolved playlists as untrusted network inputs.
+// In particular, never pass quotes, whitespace or a local path to a helper.
+static bool ValidStreamUrl(const std::string& url,bool httpsOnly,bool twitchVariant=false){
+    if(url.empty() || url.size()>16384 ||
+       std::any_of(url.begin(),url.end(),[](unsigned char c){
+           return c<=0x20 || c>=0x7f || c=='"' || c=='\\';
+       }))return false;
+    const std::wstring wide(url.begin(),url.end());
+    URL_COMPONENTS parts{};
+    parts.dwStructSize=sizeof(parts);
+    parts.dwHostNameLength=parts.dwUserNameLength=parts.dwPasswordLength=DWORD(-1);
+    if(!WinHttpCrackUrl(wide.c_str(),0,0,&parts) || !parts.dwHostNameLength ||
+       parts.dwUserNameLength || parts.dwPasswordLength || !parts.nPort)return false;
+    if(parts.nScheme!=INTERNET_SCHEME_HTTPS && (httpsOnly || parts.nScheme!=INTERNET_SCHEME_HTTP))
+        return false;
+    const auto start=url.find("://");
+    if(start==std::string::npos || (start!=4 && start!=5))return false;
+    const auto end=url.find_first_of("/?#",start+3);
+    if(url.find('@',start+3)<end || end==start+3)return false;
+    if(!twitchVariant)return true;
+    if(parts.nScheme!=INTERNET_SCHEME_HTTPS || parts.nPort!=443 || !parts.lpszHostName)return false;
+    std::wstring_view host(parts.lpszHostName,parts.dwHostNameLength);
+    if(host.size()>253 || host.front()==L'.' || host.find(L"..")!=host.npos ||
+       host.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.")!=host.npos)
+        return false;
+    for(const std::wstring_view domain:{L"ttvnw.net",L"twitch.tv",L"twitchcdn.net",L"live-video.net"}){
+        if(host.size()<domain.size())continue;
+        const auto offset=host.size()-domain.size();
+        if((!offset || host[offset-1]==L'.') && !_wcsnicmp(host.data()+offset,domain.data(),domain.size()))return true;
+    }
+    return false;
+}
+
+static std::string LocalHelper(const char* name){
+    const auto path=moduleDir+"\\"+name;
+    const DWORD attrs=GetFileAttributesA(path.c_str());
+    if(attrs==INVALID_FILE_ATTRIBUTES || (attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+        return {};
+    return path;
 }
 
 // Children write results only to a pipe. Their stderr may contain signed stream URLs.
@@ -723,6 +803,7 @@ public:
 
     bool Start(const std::string& exe,const std::string& args){
         Close();
+        if(exe.empty())return false;
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
         HANDLE writePipe=nullptr;
         if(!CreatePipe(&readPipe,&writePipe,&sa,0))return false;
@@ -731,15 +812,28 @@ public:
         BOOL launched=FALSE;
         PROCESS_INFORMATION pi{};
         if(nul!=INVALID_HANDLE_VALUE && SetHandleInformation(readPipe,HANDLE_FLAG_INHERIT,0)){
-            STARTUPINFOA si{};
-            si.cb=sizeof(si);
+            STARTUPINFOEXA startup{};
+            auto& si=startup.StartupInfo;
+            si.cb=sizeof(startup);
             si.dwFlags=STARTF_USESTDHANDLES;
             si.hStdInput=nul;
             si.hStdError=nul;
             si.hStdOutput=writePipe;
             std::string command="\""+exe+"\" "+args;
-            launched=CreateProcessA(exe.c_str(),command.data(),nullptr,nullptr,TRUE,
-                                    CREATE_NO_WINDOW,nullptr,moduleDir.c_str(),&si,&pi);
+            // Inherit only stdout and NUL, never arbitrary game or plugin handles.
+            HANDLE allowed[]={writePipe,nul};
+            SIZE_T size=0;
+            InitializeProcThreadAttributeList(nullptr,1,0,&size);
+            std::vector<BYTE> storage(size);
+            startup.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+            if(size && InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&size)){
+                if(UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                             allowed,sizeof(allowed),nullptr,nullptr)){
+                    launched=CreateProcessA(exe.c_str(),command.data(),nullptr,nullptr,TRUE,
+                        CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,nullptr,moduleDir.c_str(),&si,&pi);
+                }
+                DeleteProcThreadAttributeList(startup.lpAttributeList);
+            }
         }
         CloseHandle(writePipe);
         if(nul!=INVALID_HANDLE_VALUE)CloseHandle(nul);
@@ -777,13 +871,14 @@ public:
 
 static bool ResolveSource(LONG selected=-1){
     const auto& type=sourceType;
+    streamUrl.clear();
     if(type=="Direct" || type=="direct" || type.empty() ||
        type=="HLS" || type=="hls" || type=="DirectHLS"){
+        if(!ValidStreamUrl(sourceInput,!allowHttp))return false;
         streamUrl=sourceInput;
         sourceIsHls=(type=="HLS" || type=="hls" || type=="DirectHLS" || IsHlsUrl(streamUrl));
         return !streamUrl.empty();
     }
-    streamUrl.clear();
     if(!IsTwitchType(type))return false;
 
     const std::string prefix="https://www.twitch.tv/";
@@ -792,14 +887,14 @@ static bool ResolveSource(LONG selected=-1){
         return false;
 
     streamUrl=twitch::Resolve(sourceInput.substr(prefix.size()),selected,StationChanged);
-    if(!streamUrl.empty()){
+    if(ValidStreamUrl(streamUrl,true,true)){
         sourceIsHls=true;
         return true;
     }
     if(StationChanged(selected))return false;
 
     ChildOutput resolver;
-    if(!resolver.Start(moduleDir+"\\yt-dlp.exe",
+    if(!resolver.Start(LocalHelper("yt-dlp.exe"),
         "--ignore-config --no-playlist --no-warnings --socket-timeout 6 --retries 1 "
         "--extractor-retries 1 -f \"bestaudio[protocol^=m3u8]/best[protocol^=m3u8]\" -g -- \""+sourceInput+"\""))
         return false;
@@ -819,29 +914,16 @@ static bool ResolveSource(LONG selected=-1){
     while(!resolver.Finished() && GetTickCount64()<deadline && !StationChanged(selected))Sleep(10);
     if(!resolver.Succeeded() || StationChanged(selected))return false;
     const std::string url=result.substr(0,result.find_first_of("\r\n"));
-    if(url.rfind("https://",0)!=0 || url.find_first_of(" \t\"\\")!=std::string::npos)return false;
+    if(!ValidStreamUrl(url,true,true))return false;
     streamUrl=url;
     sourceIsHls=true;
     return true;
 }
 
-static std::string FindFfmpeg(){
-    const std::string local=moduleDir+"\\ffmpeg.exe";
-    const DWORD attrs=GetFileAttributesA(local.c_str());
-    if(attrs!=INVALID_FILE_ATTRIBUTES && !(attrs&FILE_ATTRIBUTE_DIRECTORY))return local;
-    // Search PATH explicitly so a copy from GTA's current working directory is never chosen implicitly.
-    const DWORD size=GetEnvironmentVariableA("PATH",nullptr,0);
-    if(!size)return {};
-    std::string path(size,'\0');
-    GetEnvironmentVariableA("PATH",path.data(),size);
-    char file[MAX_PATH]{};
-    const DWORD length=SearchPathA(path.c_str(),"ffmpeg.exe",nullptr,MAX_PATH,file,nullptr);
-    return length && length<MAX_PATH?file:std::string{};
-}
-
 static bool OpenFfmpeg(ChildOutput& decoder,const std::string& exe){
-    if(exe.empty())return false;
+    if(exe.empty() || !ValidStreamUrl(streamUrl,true,sourceIsTwitch))return false;
     if(!decoder.Start(exe,"-hide_banner -nostdin -loglevel error -rw_timeout 8000000 "
+                          "-tls_verify 1 -protocol_whitelist https,tls,tcp,crypto "
                           "-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 "
                           "-reconnect_on_http_error 429,5xx -reconnect_delay_max 3 "
                           "-i \""+streamUrl+"\" -map 0:a:0 -vn -ac 2 -ar 48000 -c:a pcm_f32le -f f32le pipe:1"))
@@ -851,8 +933,41 @@ static bool OpenFfmpeg(ChildOutput& decoder,const std::string& exe){
     return true;
 }
 
-static bool LoadBass(){
-    if(!bassLib)bassLib=LoadLibraryA((moduleDir+"\\bass.dll").c_str());
+// The timer exists only during synchronous open. Drain it before reusing the
+// request address, including when a station was changed twice during open.
+class PendingOpen {
+    BassCancel cancel;
+    unsigned generation;
+    ULONGLONG deadline=GetTickCount64()+30000;
+    PTP_TIMER timer=nullptr;
+    std::atomic_flag cancelling=ATOMIC_FLAG_INIT;
+    static void CALLBACK Check(PTP_CALLBACK_INSTANCE,void* context,PTP_TIMER){
+        auto& self=*static_cast<PendingOpen*>(context);
+        if(self.generation==requestGeneration.load() && GetTickCount64()<self.deadline)return;
+        if(!self.cancelling.test_and_set() && !self.cancel(context))self.cancelling.clear();
+    }
+public:
+    PendingOpen(BassCancel fn,unsigned id):cancel(fn),generation(id){
+        if(!cancel)return;
+        timer=CreateThreadpoolTimer(Check,this,nullptr);
+        if(!timer)return;
+        FILETIME due{static_cast<DWORD>(-1000000),MAXDWORD}; // relative 100 ms
+        SetThreadpoolTimer(timer,&due,100,0);
+    }
+    ~PendingOpen(){
+        if(!timer)return;
+        SetThreadpoolTimer(timer,nullptr,0,0);
+        WaitForThreadpoolTimerCallbacks(timer,TRUE);
+        CloseThreadpoolTimer(timer);
+    }
+};
+
+static bool InitializeBass(){
+    static std::mutex initLock;
+    std::lock_guard<std::mutex> guard(initLock);
+    if(bassInitialized)return true;
+    constexpr DWORD search=LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32;
+    if(!bassLib)bassLib=LoadLibraryExA((moduleDir+"\\bass.dll").c_str(),nullptr,search);
     if(!bassLib){return false;}
     bassInit=reinterpret_cast<BASS_Init_t>(GetProcAddress(bassLib,"BASS_Init"));
     bassURL=reinterpret_cast<BASS_StreamCreateURL_t>(GetProcAddress(bassLib,"BASS_StreamCreateURL"));
@@ -861,30 +976,31 @@ static bool LoadBass(){
     bassStreamFree=reinterpret_cast<BASS_StreamFree_t>(GetProcAddress(bassLib,"BASS_StreamFree"));
     bassPluginLoad=reinterpret_cast<BASS_PluginLoad_t>(GetProcAddress(bassLib,"BASS_PluginLoad"));
     if(!bassInit||!bassURL||!bassData||!bassInfo||!bassStreamFree){return false;}
-    if(!bassInitialized){
-        if(!bassInit(0,48000,0,nullptr,nullptr)){return false;}
-        bassInitialized=true;
-        if(bassPluginLoad){
-            hlsPath=moduleDir+"\\basshls.dll";
-            std::string aac=moduleDir+"\\bass_aac.dll";
-            bassPluginLoad(hlsPath.c_str(),0);
-            hlsLib=LoadLibraryA(hlsPath.c_str());
-            bassPluginLoad(aac.c_str(),0);
-
-        }
+    if(!bassInit(0,48000,0,nullptr,nullptr))return false;
+    if(bassPluginLoad){
+        hlsPath=moduleDir+"\\basshls.dll";
+        std::string aac=moduleDir+"\\bass_aac.dll";
+        bassPluginLoad(hlsPath.c_str(),0);
+        hlsLib=LoadLibraryExA(hlsPath.c_str(),nullptr,search);
+        if(hlsLib)bassHlsURL=reinterpret_cast<BASS_HLS_StreamCreateURL_t>(GetProcAddress(hlsLib,"BASS_HLS_StreamCreateURL"));
+        bassPluginLoad(aac.c_str(),0);
     }
-    if(sourceIsHls){
-        if(!bassPluginLoad){return false;}
-        if(!hlsLib){return false;}
-        bassHlsURL=reinterpret_cast<BASS_HLS_StreamCreateURL_t>(hlsLib?GetProcAddress(hlsLib,"BASS_HLS_StreamCreateURL"):nullptr);
-        if(!bassHlsURL){return false;}
+    bassInitialized=true;
+    return true;
+}
 
-        bassStream=bassHlsURL(streamUrl.c_str(),BASS_STREAM_DECODE|BASS_SAMPLE_FLOAT,nullptr,nullptr);
-    } else {
-
-        bassStream=bassURL(streamUrl.c_str(),0,BASS_STREAM_BLOCK|BASS_STREAM_DECODE|BASS_SAMPLE_FLOAT,nullptr,nullptr);
+static bool LoadBass(unsigned generation=requestGeneration.load()){
+    if(!InitializeBass() || (sourceIsHls && !bassHlsURL))return false;
+    const auto setDevice=reinterpret_cast<BOOL (WINAPI*)(DWORD)>(GetProcAddress(bassLib,"BASS_SetDevice"));
+    if(!setDevice || !setDevice(0) || generation!=requestGeneration.load())return false;
+    {
+        PendingOpen pending(reinterpret_cast<BassCancel>(GetProcAddress(bassLib,"BASS_StreamCancel")),generation);
+        constexpr DWORD flags=BASS_STREAM_DECODE|BASS_SAMPLE_FLOAT;
+        bassStream=sourceIsHls?bassHlsURL(streamUrl.c_str(),flags,nullptr,&pending)
+                              :bassURL(streamUrl.c_str(),0,BASS_STREAM_BLOCK|flags,nullptr,&pending);
     }
     if(!bassStream){return false;}
+    if(generation!=requestGeneration.load()){bassStreamFree(bassStream);bassStream=0;return false;}
     BassInfo ci{};
     if(!bassInfo(bassStream,&ci) || (ci.chans!=1 && ci.chans!=2) || ci.freq<minInputRate || ci.freq>96000){bassStreamFree(bassStream);bassStream=0;return false;}
     bassFreq=ci.freq; bassChans=ci.chans;
@@ -893,6 +1009,7 @@ static bool LoadBass(){
 }
 // Enumeration uses the Windows INI API, including section names.
 static void LoadStations(){
+    allowHttp=GetPrivateProfileIntA("RadioStream","AllowHttp",0,iniFile.c_str())==1;
     std::vector<char> sections(65536,0);
     GetPrivateProfileSectionNamesA(sections.data(),static_cast<DWORD>(sections.size()),iniFile.c_str());
     for(const char* p=sections.data();*p;p+=strlen(p)+1){
@@ -900,9 +1017,10 @@ static void LoadStations(){
         char name[256]{},type[64]{},url[2048]{},gain[64]{};
         GetPrivateProfileStringA(p,"Name",p+7,name,sizeof(name),iniFile.c_str());
         GetPrivateProfileStringA(p,"Type","Direct",type,sizeof(type),iniFile.c_str());
-        GetPrivateProfileStringA(p,"URL","",url,sizeof(url),iniFile.c_str());
+        if(GetPrivateProfileStringA(p,"URL","",url,sizeof(url),iniFile.c_str())>=sizeof(url)-1)continue;
         GetPrivateProfileStringA(p,"Volume","1.0",gain,sizeof(gain),iniFile.c_str());
         if(GetPrivateProfileIntA(p,"Enabled",1,iniFile.c_str())==0 || !*url)continue;
+        if(!ValidStreamUrl(url,IsTwitchType(type) || !allowHttp))continue;
         char* tail=nullptr;errno=0;float vol=strtof(gain,&tail);
         if(errno==ERANGE || tail==gain || *tail || !std::isfinite(vol) || vol<0 || vol>4)vol=1.f;
         const bool normalize=GetPrivateProfileIntA(p,"Normalize",IsTwitchType(type)?1:0,iniFile.c_str())!=0;
@@ -932,13 +1050,10 @@ static std::wstring Utf8ToWide(const std::string& text){
     return w;
 }
 
-namespace radio_menu { static void PollToggle(); }
-
 static DWORD WINAPI PauseWorker(void*){
     for(;;){
         HandlePauseEdge(pcmBus.pollPause());
         UpdateLateMixVoices();
-        radio_menu::PollToggle();
         Sleep(25);
     }
 }
@@ -960,7 +1075,7 @@ public:
                 const float left=index<0?previous[channel]:src[index*channels+inputChannel];
                 const float right=src[(index+1)*channels+inputChannel];
                 float level=(left+(right-left)*fraction)*gain;
-                if(limit && !std::isfinite(level))level=0;
+                if(!std::isfinite(level))level=0;
                 if(limit && std::abs(level)>0.85f){
                     const float excess=std::abs(level)-0.85f;
                     level=std::copysign(0.85f+0.14f*(excess/(excess+0.14f)),level);
@@ -999,8 +1114,7 @@ public:
     }
 };
 
-static DWORD WINAPI DecodeWorker(void*){
-    // Requests posted during a BASS call remain pending until the call returns.
+static void DecodeStation(LONG selected){
     constexpr int blockFrames=4096;
     constexpr int maxUpsample=pcmRate/minInputRate;
     std::vector<float> src(blockFrames*2);
@@ -1012,42 +1126,29 @@ static DWORD WINAPI DecodeWorker(void*){
     DWORD retryMs=1000;
     ULONGLONG retryAt=0;
     uint64_t decodedFrames=0;
-    LONG selected=-1;
-    DWORD noDataSince=0;
+    ULONGLONG noDataSince=0;
     ULONGLONG paceStart=0;
     uint64_t pacedFrames=0;
-    for(;;){
-        const LONG request=InterlockedExchange(&requestedStation,-1);
-        if(request>=0 && request!=selected){
-            InterlockedExchange(&streamReady,0);
-            if(bassStream){bassStreamFree(bassStream);bassStream=0;}
-            ffmpeg.Close();
-            preferFfmpeg=false;
-            retryAt=0;
-            retryMs=1000;
-            leveler={};
-            selected=request;
-            SetSource(selected);
-            pcmBus.reset();
-            InterlockedExchange(&activeStation,selected);
-            WritePrivateProfileStringA("RadioStream","ActiveSource",stations[selected].key.c_str(),iniFile.c_str());
-
-        }
+    const unsigned generation=decoderGeneration;
+    SetSource(selected);
+    {
+        static std::mutex saveLock;
+        std::lock_guard<std::mutex> guard(saveLock);
+        if(StationChanged(selected))return;
+        WritePrivateProfileStringA("RadioStream","ActiveSource",stations[selected].key.c_str(),iniFile.c_str());
+    }
+    while(!StationChanged(selected)){
         if(!bassStream && !ffmpeg.Active()){
-            if(GetTickCount64()<retryAt || selected<0){Sleep(40);continue;}
+            if(GetTickCount64()<retryAt){Sleep(40);continue;}
             if(ResolveSource(selected) && !StationChanged(selected)){
-                const std::string ffmpegExe=sourceIsTwitch?FindFfmpeg():std::string{};
+                const std::string ffmpegExe=sourceIsTwitch?LocalHelper("ffmpeg.exe"):std::string{};
                 if(preferFfmpeg)OpenFfmpeg(ffmpeg,ffmpegExe);
-                if(!ffmpeg.Active() && !LoadBass() && !StationChanged(selected))
+                if(!ffmpeg.Active() && !LoadBass(generation) && !StationChanged(selected))
                     OpenFfmpeg(ffmpeg,ffmpegExe);
                 if(ffmpeg.Active())preferFfmpeg=true;
                 streamUrl.clear();
             }
-            if(StationChanged(selected)){
-                if(bassStream){bassStreamFree(bassStream);bassStream=0;}
-                ffmpeg.Close();
-                continue;
-            }
+            if(StationChanged(selected))return;
             if(!bassStream && !ffmpeg.Active()){
                 retryAt=GetTickCount64()+retryMs;
                 if(sourceIsTwitch)retryMs=std::min<DWORD>(retryMs*2,8000);
@@ -1058,22 +1159,29 @@ static DWORD WINAPI DecodeWorker(void*){
             noDataSince=0;
             paceStart=0;
             pacedFrames=0;
+            std::lock_guard<std::mutex> guard(requestLock);
+            if(StationChanged(selected))return;
             pcmBus.reset();
         }
         const DWORD frameBytes=bassChans*sizeof(float);
         const bool fromFfmpeg=ffmpeg.Active();
-        const DWORD got=fromFfmpeg?ffmpeg.Read(src.data(),blockFrames*frameBytes,frameBytes)
+        const DWORD bytesRead=fromFfmpeg?ffmpeg.Read(src.data(),blockFrames*frameBytes,frameBytes)
                                   :bassData(bassStream,src.data(),blockFrames*frameBytes);
-        const LONG pending=InterlockedCompareExchange(&requestedStation,0,0);
-        if(pending>=0 && pending!=selected)continue;
+        const DWORD got=bytesRead<=blockFrames*frameBytes && bytesRead%frameBytes==0
+                        ?bytesRead:DWORD(-1);
+        if(StationChanged(selected))return;
         if(got==0 || got==0xFFFFFFFF){
-            if(!noDataSince)noDataSince=GetTickCount();
-            const DWORD elapsed=GetTickCount()-noDataSince;
+            if(!noDataSince)noDataSince=GetTickCount64();
+            const ULONGLONG elapsed=GetTickCount64()-noDataSince;
             const DWORD grace=got==0?(fromFfmpeg && !decodedFrames?16000:10000)
                                     :fromFfmpeg?0:2000;
             if(elapsed<grace){Sleep(60);continue;}
 
-            InterlockedExchange(&streamReady,0);
+            {
+                std::lock_guard<std::mutex> guard(requestLock);
+                if(StationChanged(selected))return;
+                InterlockedExchange(&streamReady,0);
+            }
             if(bassStream){bassStreamFree(bassStream);bassStream=0;}
             ffmpeg.Close();
             if(sourceIsTwitch){
@@ -1094,8 +1202,19 @@ static DWORD WINAPI DecodeWorker(void*){
         const size_t written=resampler.convert(src.data(),frames,static_cast<int>(bassFreq),
                                                static_cast<int>(bassChans),gain,dst.data(),normalizeSource);
         if(!written)continue;
-        const size_t buffered=pcmBus.put(reinterpret_cast<const BYTE*>(dst.data()),written*pcmFrameBytes);
-        if(buffered>=Broadcast::startupBytes)InterlockedExchange(&streamReady,1);
+        size_t buffered=0;
+        {
+            // Validate and commit together so even A -> B -> A cannot publish
+            // stale samples or change the new station's readiness.
+            std::lock_guard<std::mutex> guard(requestLock);
+            if(StationChanged(selected))return;
+            buffered=pcmBus.put(reinterpret_cast<const BYTE*>(dst.data()),written*pcmFrameBytes);
+            if(buffered>=Broadcast::startupBytes){
+                lastProgress=GetTickCount64();
+                retriedStall=false;
+                InterlockedExchange(&streamReady,1);
+            }
+        }
 
         const ULONGLONG now=GetTickCount64();
         if(!paceStart){
@@ -1113,10 +1232,52 @@ static DWORD WINAPI DecodeWorker(void*){
         }
     }
 }
+static DWORD WINAPI DecodeWorker(void*){
+    for(;;){
+        const DWORD wake=WaitForSingleObject(stationEvent,1000);
+        if(wake!=WAIT_OBJECT_0 && wake!=WAIT_TIMEOUT)return 1;
+        LONG selected;
+        {
+            std::lock_guard<std::mutex> guard(requestLock);
+            // A synchronous decoder may never return to its own timeout loop.
+            // Allow one takeover until playback resumes or the user retunes.
+            if(InterlockedCompareExchange(&requestedStation,0,0)<0){
+                const LONG active=InterlockedCompareExchange(&activeStation,0,0);
+                if(retriedStall || active<0 || !lastProgress ||
+                   GetTickCount64()-lastProgress<35000)continue;
+                retriedStall=true;
+                ++requestGeneration;
+                InterlockedExchange(&requestedStation,active);
+            }
+            selected=InterlockedExchange(&requestedStation,-1);
+            if(selected<0 || static_cast<size_t>(selected)>=stations.size())continue;
+            decoderGeneration=requestGeneration.load();
+            lastProgress=GetTickCount64();
+            InterlockedExchange(&streamReady,0);
+            pcmBus.reset();
+            InterlockedExchange(&activeStation,selected);
+        }
+        DecodeStation(selected);
+        if(bassStream){bassStreamFree(bassStream);bassStream=0;}
+        streamUrl.clear();
+    }
+}
+
 static void StartStream(){
-    if(InterlockedCompareExchange(&streamStarted,1,0)!=0)return;
-    HANDLE thread=CreateThread(nullptr,0,DecodeWorker,nullptr,0,nullptr);
-    if(thread)CloseHandle(thread);else {InterlockedExchange(&streamStarted,0);}
+    // Keep a bounded number of workers. Only the latest selection produces PCM.
+    // Opening, reading and freeing a stream never hold requestLock.
+    std::lock_guard<std::mutex> guard(requestLock);
+    if(InterlockedCompareExchange(&requestedStation,0,0)<0)return;
+    if(!stationEvent)stationEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    if(!stationEvent)return;
+    static unsigned workers=0;
+    while(workers<4){
+        HANDLE thread=CreateThread(nullptr,0,DecodeWorker,nullptr,0,nullptr);
+        if(!thread)break;
+        CloseHandle(thread);
+        ++workers;
+    }
+    SetEvent(stationEvent);
 }
 
 static MakeReader makeOriginal = nullptr;
@@ -1154,18 +1315,26 @@ static HRESULT STDMETHODCALLTYPE NextProbe(void* reader, WORD stream, void** sam
     return hr;
 }
 static bool Patch(void** slot, void* replacement, void** original) {
-    if (!slot || !*slot) return false;
+    std::lock_guard<std::mutex> guard(patchLock);
+    if(patchFault || !slot || reinterpret_cast<uintptr_t>(slot)%alignof(void*) ||
+       !replacement || !original || *original)return false;
+    void* expected=nullptr;
+    if(!ReadGameState(reinterpret_cast<uintptr_t>(slot),expected) || !expected || expected==replacement)return false;
     DWORD old=0;
     if (!VirtualProtect(slot,sizeof(void*),PAGE_READWRITE,&old)) return false;
-    *original = *slot;
-    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(slot), replacement);
-    DWORD ignored=0; VirtualProtect(slot,sizeof(void*),old,&ignored);
-    return true;
+    *original=expected;
+    const bool installed=InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(slot),
+                                                          replacement,expected)==expected;
+    if(!installed)*original=nullptr;
+    RestoreProtection(slot,sizeof(void*),old);
+    return installed;
 }
 static HRESULT WINAPI MakeProbe(void* cert, DWORD rights, void** reader) {
     HRESULT hr = makeOriginal(cert,rights,reader);
 
     if (SUCCEEDED(hr) && reader && *reader) {
+        static std::mutex readerHookLock;
+        std::lock_guard<std::mutex> guard(readerHookLock);
         auto table = *reinterpret_cast<void***>(*reader);
         if (!openOriginal) Patch(&table[3],reinterpret_cast<void*>(&OpenProbe),reinterpret_cast<void**>(&openOriginal));
         if (!nextOriginal) Patch(&table[7],reinterpret_cast<void*>(&NextProbe),reinterpret_cast<void**>(&nextOriginal));
@@ -1175,31 +1344,44 @@ static HRESULT WINAPI MakeProbe(void* cert, DWORD rights, void** reader) {
 static bool HookGameImport(HMODULE module,const char* library,const char* function,
                            void* replacement,void** original) {
     auto base = reinterpret_cast<BYTE*>(module);
-    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    IMAGE_DOS_HEADER header{};
+    if(!ReadGameState(reinterpret_cast<uintptr_t>(base),header))return false;
+    auto dos=&header;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 0x1000) return false;
-    auto nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    IMAGE_NT_HEADERS32 image{};
+    if(!ReadGameState(reinterpret_cast<uintptr_t>(base+dos->e_lfanew),image))return false;
+    auto nt=&image;
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return false;
     DWORD size=nt->OptionalHeader.SizeOfImage;
+    if(size>UINTPTR_MAX-reinterpret_cast<uintptr_t>(base) ||
+       nt->OptionalHeader.NumberOfRvaAndSizes<=IMAGE_DIRECTORY_ENTRY_IMPORT)return false;
     auto valid=[size](DWORD rva,DWORD n){return rva && rva<size && n<=size-rva;};
     auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!valid(dir.VirtualAddress,sizeof(IMAGE_IMPORT_DESCRIPTOR))) return false;
+    if(!dir.Size || !valid(dir.VirtualAddress,dir.Size))return false;
+    auto matches=[&](DWORD rva,const char* expected,bool ignoreCase){
+        char text[128]{};
+        const size_t length=strlen(expected)+1;
+        if(length>sizeof(text) || !valid(rva,length) ||
+           !ReadGameBytes(reinterpret_cast<uintptr_t>(base+rva),text,length) || text[length-1])return false;
+        return ignoreCase?!_stricmp(text,expected):!strcmp(text,expected);
+    };
     for(DWORD i=0;i<dir.Size/sizeof(IMAGE_IMPORT_DESCRIPTOR);++i){
         DWORD at=dir.VirtualAddress+i*sizeof(IMAGE_IMPORT_DESCRIPTOR);
         if(!valid(at,sizeof(IMAGE_IMPORT_DESCRIPTOR)))break;
-        auto d=reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base+at);
+        IMAGE_IMPORT_DESCRIPTOR descriptor{};
+        if(!ReadGameState(reinterpret_cast<uintptr_t>(base+at),descriptor))return false;
+        auto d=&descriptor;
         if(!d->Name)break;
-        if(!valid(d->Name,12)||!d->FirstThunk||!d->OriginalFirstThunk)continue;
-        if(_stricmp(reinterpret_cast<char*>(base+d->Name),library))continue;
-        for(DWORD j=0;j<size/sizeof(IMAGE_THUNK_DATA32);++j){
+        if(!valid(d->FirstThunk,4)||!valid(d->OriginalFirstThunk,4)||!matches(d->Name,library,true))continue;
+        const DWORD remaining=size-std::max<DWORD>(d->FirstThunk,d->OriginalFirstThunk);
+        for(DWORD j=0;j<remaining/sizeof(IMAGE_THUNK_DATA32);++j){
             DWORD a=d->OriginalFirstThunk+j*sizeof(IMAGE_THUNK_DATA32),b=d->FirstThunk+j*sizeof(IMAGE_THUNK_DATA32);
             if(!valid(a,sizeof(IMAGE_THUNK_DATA32))||!valid(b,sizeof(IMAGE_THUNK_DATA32)))break;
-            auto name=reinterpret_cast<IMAGE_THUNK_DATA32*>(base+a);
-            auto call=reinterpret_cast<IMAGE_THUNK_DATA32*>(base+b);
-            if(!name->u1.AddressOfData||!call->u1.Function)break;
-            if(IMAGE_SNAP_BY_ORDINAL32(name->u1.Ordinal)||!valid(name->u1.AddressOfData,4))continue;
-            auto entry=reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base+name->u1.AddressOfData);
-            if(!strcmp(reinterpret_cast<char*>(entry->Name),function))
-                return Patch(reinterpret_cast<void**>(&call->u1.Function),replacement,original);
+            DWORD name=0;
+            if(!ReadGameState(reinterpret_cast<uintptr_t>(base+a),name)||!name)break;
+            if(IMAGE_SNAP_BY_ORDINAL32(name)||!valid(name,3))continue;
+            if(matches(name+offsetof(IMAGE_IMPORT_BY_NAME,Name),function,false))
+                return Patch(reinterpret_cast<void**>(base+b),replacement,original);
         }
     }
     return false;
@@ -1207,11 +1389,15 @@ static bool HookGameImport(HMODULE module,const char* library,const char* functi
 #include "RadioMenu.h"
 
 static DWORD WINAPI Worker(void* context){
+    // The window, mixer and COM callbacks must remain valid until process exit.
+    HMODULE pinned=nullptr;
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           static_cast<LPCWSTR>(context),&pinned) || pinned!=context)return 0;
     char path[MAX_PATH]{};
-    if(!GetModuleFileNameA(static_cast<HMODULE>(context),path,MAX_PATH))return 0;
+    const DWORD length=GetModuleFileNameA(static_cast<HMODULE>(context),path,MAX_PATH);
+    if(!length || length>=MAX_PATH)return 0;
     moduleDir=std::string(path).substr(0,std::string(path).find_last_of("\\/"));
     HMODULE game=GetModuleHandleW(nullptr);
-    radio_menu::InstallInput(game);
     IsPauseMenuActive pauseQuery=FindPauseQuery(game);
     if(pauseQuery)gameBase=reinterpret_cast<uintptr_t>(game);
 
@@ -1225,7 +1411,7 @@ static DWORD WINAPI Worker(void* context){
         if(!_stricmp(stations[i].key.c_str(),active)){InterlockedExchange(&activeStation,static_cast<LONG>(i));break;}
     LONG index=InterlockedCompareExchange(&activeStation,0,0);
     if(index>=0 && static_cast<size_t>(index)<stations.size()){
-        InterlockedExchange(&requestedStation,index);
+        RequestStation(index);
         StartStream();
     }
 

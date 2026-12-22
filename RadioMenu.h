@@ -1,12 +1,9 @@
 #pragma once
 
 #include <d3d9.h>
-#define DIRECTINPUT_VERSION 0x0800
-#include <dinput.h>
 #include <array>
 #include <memory>
 #pragma comment(lib, "Gdi32.lib")
-#pragma comment(lib, "dxguid.lib")
 
 namespace radio_menu {
 
@@ -27,8 +24,7 @@ struct ListSelection {
 // Optional per-process telemetry for diagnosing the menu without writing log files.
 enum class Event : size_t { loaded, importHook, factory, deviceSlot, deviceHook, inputHook,
                             present, f10, draw, drawError, wrapperFound, realDevice, swapHook,
-                            swapCallback, deviceCallback, inputImport, keyboardDevice, mouseDevice,
-                            keyboardCaptured, mouseCaptured, wheelSteps, escapeClosed, count };
+                            swapCallback, deviceCallback, wheelSteps, escapeClosed, count };
 #ifdef RADIOSTREAM_MENU_DIAGNOSTICS
 static LONG* telemetry=nullptr;
 static HANDLE telemetryMapping=nullptr;
@@ -50,34 +46,47 @@ static void Record(Event){}
 
 enum class Input { open, up, down, pageUp, pageDown, home, end, connect };
 static std::atomic<bool> visible{false};
+static std::atomic<bool> phoneConfirmed{false};
+static std::atomic<ULONGLONG> openRequest{0};
 static std::atomic<ULONGLONG> lastDraw{0};
+static std::atomic<HWND> gameWindow{nullptr};
+
+static bool GameInForeground(){
+    const HWND game=gameWindow.load();
+    return game && GetForegroundWindow()==game;
+}
 
 static bool CapturingInput(){
     const auto tick=lastDraw.load();
-    return visible.load() && tick && GetTickCount64()-tick<500;
+    return visible.load() && tick && GetTickCount64()-tick<500 && GameInForeground();
 }
 static std::atomic<WNDPROC> previousWindowProc{nullptr};
-static std::atomic<HWND> gameWindow{nullptr};
-static std::atomic<bool> f10Down{false};
-static std::atomic<bool> escapeOwned{false};
-static std::atomic<ULONGLONG> inputReleaseUntil{0};
-static std::atomic<ULONGLONG> lastDirectWheel{0},lastMouseState{0};
+static bool consumeEscapeUp=false; // Window thread only.
 static std::mutex inputLock;
 static std::array<Input,64> inputs{};
 static size_t inputCount=0;
 static int wheelRemainder=0;
+static ULONGLONG wheelTick=0;
+static bool wheelFromGame=false;
 static ListSelection selection;
 static std::vector<std::wstring> labels;
 
 static void Queue(Input input){
     std::lock_guard<std::mutex> guard(inputLock);
-    if(input==Input::open){inputCount=0;wheelRemainder=0;}
+    if(input==Input::open){inputCount=0;wheelRemainder=0;wheelTick=0;}
     if(inputCount<inputs.size())inputs[inputCount++]=input;
 }
 
-static void ScrollWheel(LONG delta){
+static void ScrollWheel(LONG delta,bool fromGame=false){
     if(!delta)return;
     std::lock_guard<std::mutex> guard(inputLock);
+    if(!CapturingInput())return;
+    // Both routes can report the same notch. Keep one source per burst.
+    const ULONGLONG now=GetTickCount64();
+    if(wheelTick && wheelFromGame!=fromGame && now-wheelTick<150)return;
+    if(wheelFromGame!=fromGame)wheelRemainder=0;
+    wheelFromGame=fromGame;
+    wheelTick=now;
     wheelRemainder+=std::clamp(delta,-12L*WHEEL_DELTA,12L*WHEEL_DELTA);
     const int steps=wheelRemainder/WHEEL_DELTA;
     wheelRemainder%=WHEEL_DELTA;
@@ -88,81 +97,149 @@ static void ScrollWheel(LONG delta){
 }
 
 static void CloseMenu(){
-    // Drop buffered game input crossing the transition to normal controls.
-    if(CapturingInput())inputReleaseUntil.store(GetTickCount64()+120);
+    openRequest.store(0);
     visible.store(false);
-}
-
-static void CloseOnEscape(){
-    if(escapeOwned.exchange(true))return;
-    Record(Event::escapeClosed);
-    CloseMenu();
+    phoneConfirmed.store(false);
+    std::lock_guard<std::mutex> guard(inputLock);
+    inputCount=0;
+    wheelRemainder=0;
 }
 
 static void ToggleMenu(){
-    if(f10Down.exchange(true))return;
     Record(Event::f10);
-    if(visible.load())CloseMenu();
-    else {Queue(Input::open);lastDraw.store(0);visible.store(true);}
+    if(visible.load() || openRequest.load())CloseMenu();
+    else openRequest.store(GetTickCount64());
+}
+// Steam CE 1.2.0.59. CODE_WANTS_MOBILE_PHONE_REMOVED reads a bitmask.
+// The game's phone update advances request 4 to 8, then expires 8 on its
+// next pass. Check both operations and all three relocated references.
+static bool MatchesPhoneUpdate(uintptr_t flags,const BYTE* query,const BYTE* update){
+    constexpr BYTE test[]={0x8B,0x44,0x24,4,0x33,0xC9,0x39,0x0D};
+    constexpr BYTE result[]={0x8B,0,0x0F,0x95,0xC1,0x89,8,0xC3};
+    constexpr BYTE expire[]={0xA8,8,0x74,8,0x83,0xE0,0xF7,0xA3};
+    constexpr BYTE advance[]={0xA8,4,0x74,0x1A,0x83,0xE0,0xFB,0x83,0xC8,8,0x6A,0,0xA3};
+    return !memcmp(query,test,sizeof(test)) && !memcmp(query+8,&flags,sizeof(flags)) &&
+           !memcmp(query+12,result,sizeof(result)) && !memcmp(update,expire,sizeof(expire)) &&
+           !memcmp(update+8,&flags,sizeof(flags)) && !memcmp(update+12,advance,sizeof(advance)) &&
+           !memcmp(update+25,&flags,sizeof(flags));
 }
 
-static void PollToggle(){
-    if(escapeOwned.load() && GetTickCount64()>=inputReleaseUntil.load() &&
-       !(GetAsyncKeyState(VK_ESCAPE)&0x8000))escapeOwned.store(false);
-    const HWND foreground=GetForegroundWindow();
-    if(foreground && foreground==gameWindow.load())return; // The subclass owns this key.
-    const bool down=(GetAsyncKeyState(VK_F10)&0x8000)!=0;
-    if(!down){f10Down.store(false);return;}
-    DWORD pid=0;
-    GetWindowThreadProcessId(foreground,&pid);
-    if(pid==GetCurrentProcessId() && !(GetAsyncKeyState(VK_MENU)&0x8000))ToggleMenu();
+static volatile LONG* FindPhoneRequests(HMODULE game){
+    if(!FindPauseQuery(game))return nullptr;
+    const auto base=reinterpret_cast<uintptr_t>(game);
+    const uintptr_t flags=base+0x14B6ED8;
+    BYTE query[20]{},update[29]{};
+    if(!ReadGameState(base+0x1E6F60,query) || !ReadGameState(base+0x1BFC76,update) ||
+       !MatchesPhoneUpdate(flags,query,update))return nullptr;
+    MEMORY_BASIC_INFORMATION memory{};
+    if(!VirtualQuery(reinterpret_cast<void*>(flags),&memory,sizeof(memory)) ||
+       memory.AllocationBase!=game || memory.Type!=MEM_IMAGE || memory.State!=MEM_COMMIT ||
+       (memory.Protect!=PAGE_READWRITE && memory.Protect!=PAGE_WRITECOPY))return nullptr;
+    return reinterpret_cast<volatile LONG*>(flags);
+}
+
+static bool RequestPhoneHide(volatile LONG* flags){
+    if(!flags || !CapturingInput())return false;
+    // Never clear a request owned by the game. Stop renewing on close.
+    InterlockedOr(flags,4);
+    return true;
+}
+
+// The script checks player state on GTA's tick. No GTA native calls on
+// the window, audio or graphics threads. 0 = idle, 1 = pending, 2 = drawn.
+#pragma comment(linker, "/EXPORT:RadioStreamMenuV1=_RadioStreamMenuV1@4")
+extern "C" int WINAPI RadioStreamMenuV1(int decision){
+    if(!visible.load() && !openRequest.load())return 0;
+    if(decision<0 || !GameInForeground()){
+        CloseMenu();
+        return 0;
+    }
+    // GTA IV reports wheel up as negative, unlike WM_MOUSEWHEEL.
+    if(decision==2 || decision==3){
+        ScrollWheel(decision==2?WHEEL_DELTA:-WHEEL_DELTA,true);
+        return CapturingInput()?2:1;
+    }
+    if(decision==4){
+        static auto* const flags=FindPhoneRequests(GetModuleHandleW(nullptr));
+        return RequestPhoneHide(flags)?4:0;
+    }
+    if(decision==5 || decision==6){
+        phoneConfirmed.store(decision==5 && CapturingInput());
+        return 0;
+    }
+    const auto request=openRequest.load();
+    if(request){
+        if(GetTickCount64()-request>1000){CloseMenu();return 0;}
+        if(decision==1 && openRequest.exchange(0)){
+            Queue(Input::open);
+            lastDraw.store(0);
+            visible.store(true);
+        }
+        return 1;
+    }
+    return CapturingInput()?2:1;
 }
 
 static LRESULT CALLBACK WindowProc(HWND hwnd,UINT message,WPARAM key,LPARAM detail){
-    if(message==WM_KILLFOCUS || message==WM_DESTROY){
-        if(visible.load())CloseMenu();
-        f10Down.store(false);
+    if(message==WM_KILLFOCUS || message==WM_DESTROY || (message==WM_ACTIVATEAPP && !key)){
+        CloseMenu();
+        consumeEscapeUp=false;
     }
-    if(message==WM_KEYDOWN || message==WM_KEYUP || message==WM_SYSKEYDOWN || message==WM_SYSKEYUP){
+    if((message==WM_KEYDOWN || message==WM_KEYUP || message==WM_SYSKEYDOWN || message==WM_SYSKEYUP)
+       && hwnd==gameWindow.load() && GameInForeground()){
         const bool down=message==WM_KEYDOWN || message==WM_SYSKEYDOWN;
         const bool repeat=(static_cast<ULONG_PTR>(detail)&(1UL<<30))!=0;
         const bool alt=(static_cast<ULONG_PTR>(detail)&(1UL<<29))!=0;
         if(key==VK_F10 && !alt){
             if(down && !repeat)ToggleMenu();
-            if(!down)f10Down.store(false);
             return 0;
         }
-        if(key==VK_ESCAPE && escapeOwned.load())return 0;
+        if(key==VK_ESCAPE && consumeEscapeUp){
+            if(!down){consumeEscapeUp=false;return 0;}
+            if(repeat)return 0;
+            consumeEscapeUp=false;
+        }
         if(CapturingInput() && !alt){
             switch(key){
             case VK_ESCAPE:
-                if(down)CloseOnEscape();
+                if(down){
+                    consumeEscapeUp=true;
+                    Record(Event::escapeClosed);
+                    CloseMenu();
+                }
                 return 0;
+            case VK_OEM_4: // [
             case VK_UP: if(down)Queue(Input::up); return 0;
+            case VK_OEM_6: // ]
             case VK_DOWN: if(down)Queue(Input::down); return 0;
             case VK_PRIOR: if(down)Queue(Input::pageUp); return 0;
             case VK_NEXT: if(down)Queue(Input::pageDown); return 0;
             case VK_HOME: if(down)Queue(Input::home); return 0;
             case VK_END: if(down)Queue(Input::end); return 0;
             case VK_RETURN: if(down && !repeat)Queue(Input::connect); return 0;
-            default: return 0;
+            default: break;
             }
         }
     }
-    if(CapturingInput() && message>=WM_MOUSEFIRST && message<=WM_MOUSELAST){
-        const auto stamp=lastDirectWheel.load();
-        if(message==WM_MOUSEWHEEL && (!stamp || GetTickCount64()-stamp>=250))
-            ScrollWheel(GET_WHEEL_DELTA_WPARAM(key));
+    if(message==WM_MOUSEWHEEL && CapturingInput()){
+        ScrollWheel(GET_WHEEL_DELTA_WPARAM(key));
         return 0;
     }
-    if(CapturingInput() && message==WM_CHAR)return 0;
+    if(message==WM_CHAR && (key==VK_RETURN || key==VK_ESCAPE) && CapturingInput())return 0;
     const auto previous=previousWindowProc.load();
+    if(message==WM_NCDESTROY){
+        HWND expected=hwnd;
+        gameWindow.compare_exchange_strong(expected,nullptr);
+    }
     return previous?CallWindowProcW(previous,hwnd,message,key,detail)
                    :DefWindowProcW(hwnd,message,key,detail);
 }
 
 static void AttachInput(HWND hwnd){
-    if(!hwnd || gameWindow || !IsWindow(hwnd))return;
+    static std::mutex attachLock;
+    std::lock_guard<std::mutex> guard(attachLock);
+    DWORD pid=0;
+    if(!hwnd || gameWindow || !GetWindowThreadProcessId(hwnd,&pid) || pid!=GetCurrentProcessId())return;
     // Keep the existing subclass in the chain, including installed game mods.
     auto previous=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd,GWLP_WNDPROC));
     if(!previous)return;
@@ -197,7 +274,7 @@ static void ApplyInput(int active){
         case Input::end: next=total-1; break;
         case Input::connect:
             if(total){
-                InterlockedExchange(&requestedStation,selection.selected);
+                RequestStation(selection.selected);
                 StartStream();
             }
             break;
@@ -270,7 +347,7 @@ struct PanelBitmap {
         if(previous)SelectObject(dc,previous);
     }
 
-    void Paint(int active,int requested,bool ready,bool whiteMatte){
+    void Paint(int active,int requested,bool ready,bool whiteMatte,bool arrows){
         constexpr COLORREF light=RGB(221,221,221), muted=RGB(162,162,162), accent=RGB(255,168,26);
         Fill({0,0,panelWidth,panelHeight},RGB(0,0,0));
         // Two mattes recover antialiased glyph coverage and body translucency.
@@ -298,7 +375,8 @@ struct PanelBitmap {
             Fill({487,top,492,top+thumb},accent);
         }
         Fill({20,366,492,367},RGB(78,78,78));
-        Text(L"Up / Down  or  wheel     Enter  Tune     F10 / Esc  Close",
+        Text(arrows?L"Up / Down  or  wheel     Enter  Tune     F10 / Esc  Close":
+                    L"[ / ]  or  wheel     Enter  Tune     F10 / Esc  Close",
              {20,375,492,420},hintFont,muted);
         GdiFlush();
     }
@@ -324,7 +402,8 @@ static void ReleaseTexture(){
 
 static bool PrepareTexture(IDirect3DDevice9* device,int width,int height,int active,int requested,bool ready){
     static int lastSelection=-1,lastFirst=-1,lastActive=-2,lastRequest=-2;
-    static bool lastReady=false;
+    static bool lastReady=false,lastArrows=false;
+    const bool arrows=phoneConfirmed.load();
     if(textureDevice!=device)ReleaseTexture();
     if(!panel || panel->width!=width || panel->height!=height){
         ReleaseTexture();
@@ -333,7 +412,7 @@ static bool PrepareTexture(IDirect3DDevice9* device,int width,int height,int act
         panel=std::move(bitmap);
     }
     if(panelTexture && selection.selected==lastSelection && selection.first==lastFirst &&
-       active==lastActive && requested==lastRequest && ready==lastReady)return true;
+       active==lastActive && requested==lastRequest && ready==lastReady && arrows==lastArrows)return true;
     if(!panelTexture){
         textureWidth=TextureExtent(width);
         textureHeight=TextureExtent(height);
@@ -341,14 +420,20 @@ static bool PrepareTexture(IDirect3DDevice9* device,int width,int height,int act
                                         D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&panelTexture,nullptr)))return false;
         textureDevice=device;
     }
-    panel->Paint(active,requested,ready,false);
+    panel->Paint(active,requested,ready,false,arrows);
     const auto* pixels=static_cast<const DWORD*>(panel->pixels);
     const std::vector<DWORD> black(pixels,pixels+static_cast<size_t>(width)*height);
-    panel->Paint(active,requested,ready,true);
+    panel->Paint(active,requested,ready,true,arrows);
     D3DLOCKED_RECT lock{};
     if(FAILED(panelTexture->LockRect(0,&lock,nullptr,D3DLOCK_DISCARD))){ReleaseTexture();return false;}
+    if(!lock.pBits || lock.Pitch<=0 || static_cast<size_t>(lock.Pitch)/sizeof(DWORD)<static_cast<size_t>(width) ||
+       static_cast<size_t>(height)>SIZE_MAX/static_cast<size_t>(lock.Pitch)){
+        panelTexture->UnlockRect(0);
+        ReleaseTexture();
+        return false;
+    }
     for(int y=0;y<height;++y){
-        auto* output=reinterpret_cast<DWORD*>(static_cast<BYTE*>(lock.pBits)+y*lock.Pitch);
+        auto* output=reinterpret_cast<DWORD*>(static_cast<BYTE*>(lock.pBits)+static_cast<size_t>(y)*lock.Pitch);
         for(int x=0;x<width;++x){
             const auto i=static_cast<size_t>(y)*width+x;
             const int matte=static_cast<int>(pixels[i]&255)-static_cast<int>(black[i]&255);
@@ -356,12 +441,13 @@ static bool PrepareTexture(IDirect3DDevice9* device,int width,int height,int act
             output[x]=(alpha<<24)|(black[i]&0xffffff);
         }
     }
-    panelTexture->UnlockRect(0);
+    if(FAILED(panelTexture->UnlockRect(0))){ReleaseTexture();return false;}
     lastSelection=selection.selected;
     lastFirst=selection.first;
     lastActive=active;
     lastRequest=requested;
     lastReady=ready;
+    lastArrows=arrows;
     return true;
 }
 
@@ -619,7 +705,7 @@ static HRESULT WINAPI PresentSwap(IDirect3DSwapChain9* chain,const RECT* src,con
 
 static bool HookSwapChain(IDirect3DDevice9* device){
     IDirect3DSwapChain9* chain=nullptr;
-    if(FAILED(device->GetSwapChain(0,&chain)))return false;
+    if(FAILED(device->GetSwapChain(0,&chain)) || !chain)return false;
     auto table=*reinterpret_cast<void***>(chain);
     bool hooked=false;
     {
@@ -642,17 +728,30 @@ static bool HookSwapChain(IDirect3DDevice9* device){
 
 static bool IsExecutableAddress(uintptr_t address);
 
-static IDirect3DDevice9* FindForwardedDevice(IDirect3DDevice9* wrapper){
+static IDirect3DDevice9* FindForwardedDevice(IDirect3DDevice9* wrapper,void**& verifiedTable){
     // This field belongs to the Steam 1.2.0.59 game's forwarding device,
     // not to arbitrary D3D9 implementations returned by the factory.
     if(wrapper!=forwardingWrapper.load())return nullptr;
     const auto address=reinterpret_cast<uintptr_t>(wrapper);
     uintptr_t instance=0,table=0;
-    uintptr_t methods[19]{};
+    uintptr_t methods[43]{};
+    MEMORY_BASIC_INFORMATION memory{};
     if(!ReadGameState(address+0x11AC,instance) || instance==address ||
-       !ReadGameState(instance,table) || !ReadGameState(table,methods) ||
+       !ReadGameState(instance,table) || table%alignof(void*) ||
+       !VirtualQuery(reinterpret_cast<void*>(table),&memory,sizeof(memory)) ||
+       memory.State!=MEM_COMMIT ||
+       (memory.Type!=MEM_IMAGE && !(memory.Type==MEM_PRIVATE && memory.Protect==PAGE_READWRITE)) ||
+       memory.RegionSize-(table-reinterpret_cast<uintptr_t>(memory.BaseAddress))<sizeof(methods) ||
+       !ReadGameState(table,methods) ||
        !IsExecutableAddress(methods[9]) || !IsExecutableAddress(methods[14]) ||
-       !IsExecutableAddress(methods[17]))return nullptr;
+       !IsExecutableAddress(methods[16]) || !IsExecutableAddress(methods[17]) ||
+       !IsExecutableAddress(methods[42]))return nullptr;
+    // Native D3D9 can allocate a private per-device table. Recheck both
+    // links after validating the methods, without calling the device.
+    uintptr_t current=0;
+    if(!ReadGameState(address+0x11AC,current) || current!=instance ||
+       !ReadGameState(instance,current) || current!=table)return nullptr;
+    verifiedTable=reinterpret_cast<void**>(table);
     return reinterpret_cast<IDirect3DDevice9*>(instance);
 }
 
@@ -721,6 +820,8 @@ static HRESULT WINAPI MakeDevice(IDirect3D9* factory,UINT adapter,D3DDEVTYPE typ
 static IDirect3D9* WINAPI MakeFactory(UINT sdk){
     Record(Event::factory);
     auto* factory=createFactory(sdk);
+    static std::mutex factoryLock;
+    std::lock_guard<std::mutex> guard(factoryLock);
     if(factory && !createDevice){
         auto table=*reinterpret_cast<void***>(factory);
         Patch(&table[16],reinterpret_cast<void*>(&MakeDevice),reinterpret_cast<void**>(&createDevice));
@@ -754,8 +855,22 @@ static uintptr_t ExistingDeviceSlot(uintptr_t base){
 }
 
 static Reset resetForwarded=nullptr;
+static EndSceneFn forwardedEndScene=nullptr;
+static std::atomic<IDirect3DDevice9*> forwardedTarget{nullptr};
+
+// The probe only identifies the device. Acquire the swap chain while the
+// renderer holds a live device reference, never through a borrowed pointer.
+static HRESULT WINAPI ForwardedEndScene(IDirect3DDevice9* device){
+    if(device==forwardedTarget.load() && !useRealSwap.load() && HookSwapChain(device)){
+        useRealSwap.store(true);
+        D3DDEVICE_CREATION_PARAMETERS params{};
+        if(SUCCEEDED(device->GetCreationParameters(&params)))AttachInput(params.hFocusWindow);
+    }
+    return forwardedEndScene(device);
+}
 
 static HRESULT WINAPI ResetForwarded(IDirect3DDevice9* device,D3DPRESENT_PARAMETERS* params){
+    if(device!=forwardedTarget.load())return resetForwarded(device,params);
     primarySwapTable.store(nullptr);
     {
         std::lock_guard<std::mutex> guard(graphicsLock);
@@ -780,20 +895,21 @@ static DWORD WINAPI FindExistingDevice(void* module){
         if(slot && ReadGameState(slot,instance) && instance==base+0x14DC2B8){
             auto* wrapper=reinterpret_cast<IDirect3DDevice9*>(instance);
             if(forwardingWrapper.exchange(wrapper)!=wrapper)Record(Event::wrapperFound);
-            if(auto* forwarded=FindForwardedDevice(wrapper)){
+            const bool native=WindowsD3D9Loaded();
+            std::lock_guard<std::mutex> guard(deviceHookLock);
+            void** table=nullptr;
+            if(auto* forwarded=FindForwardedDevice(wrapper,table)){
                 Record(Event::realDevice);
-                std::lock_guard<std::mutex> guard(deviceHookLock);
-                auto table=*reinterpret_cast<void***>(forwarded);
-                if(WindowsD3D9Loaded()){
-                    AttachNative(forwarded,table);
-                    return 0;
-                }
-                if(!resetForwarded)
-                    Patch(&table[16],reinterpret_cast<void*>(&ResetForwarded),reinterpret_cast<void**>(&resetForwarded));
-                if(resetForwarded && HookSwapChain(forwarded)){
-                    useRealSwap.store(true);
-                    D3DDEVICE_CREATION_PARAMETERS params{};
-                    if(SUCCEEDED(forwarded->GetCreationParameters(&params)))AttachInput(params.hFocusWindow);
+                if(native){
+                    if(AttachNative(forwarded,table))return 0;
+                }else{
+                    if(!resetForwarded)
+                        Patch(&table[16],reinterpret_cast<void*>(&ResetForwarded),reinterpret_cast<void**>(&resetForwarded));
+                    if(table[16]==reinterpret_cast<void*>(&ResetForwarded)){
+                        if(!forwardedEndScene)
+                            Patch(&table[42],reinterpret_cast<void*>(&ForwardedEndScene),reinterpret_cast<void**>(&forwardedEndScene));
+                        if(table[42]==reinterpret_cast<void*>(&ForwardedEndScene))forwardedTarget.store(forwarded);
+                    }
                 }
             }
         }
@@ -802,15 +918,9 @@ static DWORD WINAPI FindExistingDevice(void* module){
     return 0;
 }
 
-#include "RadioInput.h"
-
-static void InstallInput(HMODULE game){
+static void Install(HMODULE game){
     InitializeTelemetry();
     Record(Event::loaded);
-    direct_input::Install(game);
-}
-
-static void Install(HMODULE game){
     labels.reserve(stations.size());
     for(const auto& station:stations)labels.push_back(Utf8ToWide(station.name));
     if(HookGameImport(game,"d3d9.dll","Direct3DCreate9",

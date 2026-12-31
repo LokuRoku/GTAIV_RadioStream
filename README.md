@@ -46,6 +46,19 @@ TwitchLive defaults to Normalize=1. It raises quiet programme audio by up to 12 
 
 Station `Name` values can be in UTF-8 or the Windows system code page; the menu draws the labels as Unicode. The Windows INI API may interpret UTF-8 INI text differently on some Windows setups: if names display incorrectly, use an INI saved in your system ANSI code page or report the encoding and Windows locale.
 
+## Linux / Proton
+
+GE-Proton (seen on 11-19) can run out of memory when Independence FM opens long MP3 files, because its media reader decodes the whole file ahead of playback. If the game crashes shortly after tuning in, move your `User Music` files elsewhere and use silent placeholders with large packets instead:
+
+```sh
+for i in 1 2 3 4 5; do
+  ffmpeg -f lavfi -i anullsrc=r=48000:cl=stereo -af asetnsamples=n=48000 \
+    -t 300 -c:a pcm_s16le -f asf "radio_$i.wma"
+done
+```
+
+Then run a complete User Music scan in the game's audio settings. Each file is about 58 MB.
+
 ## Pause recovery and known limitations
 
 - On resuming from the pause menu, RadioStream advances Independence FM toward the current stream position. Short gaps under 250 ms continue from the buffered position when possible. Larger jumps use a 120 ms transition.
